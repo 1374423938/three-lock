@@ -1,0 +1,11 @@
+scenario,T1,T2,T3,Ti,Tr,treatment_start,interpretation,verification_status
+No treatment,0,0,0,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+T1 only (microenv),0.5,0,0,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+T2 only (metabolic),0,0.5,0,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+T3 only (epigenetic),0,0,0.5,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+T1+T2 (microenv+met),0.5,0.5,0,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+T2+T3 (met+epi),0,0.5,0.5,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+T1+T3 (microenv+epi),0.5,0,0.5,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+T1+T2+T3 (triple),0.5,0.5,0.5,0,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+Anti-inflam (Ti),0,0,0,0.5,0,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE
+Triple + Ti + Tr,0.5,0.5,0.5,0.25,0.15,1.5,Exploratory normalized intervention; not a clinical dose,VERIFIED_AGAINST_CODE

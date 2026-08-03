@@ -1,0 +1,10 @@
+file	lines	rough_delimiter_balance	windows_absolute_path	delimiter_counts
+00_install_packages.R	15	True	False	{'(': 16, ')': 16, '{': 0, '}': 0, '[': 2, ']': 2}
+00_utils.R	87	True	False	{'(': 89, ')': 89, '{': 12, '}': 12, '[': 8, ']': 8}
+01_scRNA_preprocessing.R	397	True	False	{'(': 349, ')': 349, '{': 14, '}': 14, '[': 18, ']': 18}
+02_macrophage_EMPIR.R	808	True	False	{'(': 718, ')': 718, '{': 51, '}': 51, '[': 87, ']': 87}
+03_ODE_model.R	806	True	False	{'(': 613, ')': 613, '{': 45, '}': 45, '[': 121, ']': 121}
+04_export_publication_source_data.R	48	True	False	{'(': 64, ')': 64, '{': 2, '}': 2, '[': 2, ']': 2}
+05_capture_session_info.R	12	True	False	{'(': 14, ')': 14, '{': 2, '}': 2, '[': 0, ']': 0}
+06_build_source_data_workbooks.R	85	True	False	{'(': 73, ')': 73, '{': 3, '}': 3, '[': 4, ']': 4}
+99_validate_repository.R	60	True	False	{'(': 68, ')': 68, '{': 7, '}': 7, '[': 1, ']': 1}

@@ -1,0 +1,2 @@
+GSM_ID,orig.ident,patient_id,tissue,clinical_status,group,group_definition,included,exclusion_reason,cells_before_QC,cells_after_QC,used_in_figure,verification_status
+,REPLACE_WITH_ACTUAL_SAMPLE_ID,,Foot skin,,FS,Healthy non-diabetic foot skin,TRUE,,,,,TO_VERIFY

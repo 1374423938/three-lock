@@ -1,0 +1,20 @@
+cluster,celltype,marker_evidence,verification_status
+0,SMCs,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+1,Fibro,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+2,Fibro,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+3,VasEndo,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+4,TLympho,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+5,Fibro,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+6,SMCs,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+7,Macrophage,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+8,DiffKera,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+9,BasalKera,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+10,SMCs,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+11,DiffKera,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+12,BLympho,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+13,Fibro,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+14,BLympho,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+15,DiffKera,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+16,DiffKera,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+17,BasalKera,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY
+18,TLympho,Imported from user-provided hard-coded mapping; verify against marker plots,TO_VERIFY

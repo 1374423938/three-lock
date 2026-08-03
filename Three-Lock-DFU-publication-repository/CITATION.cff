@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software or source-data package, please cite the associated manuscript and archived release."
+title: "Three-Lock DFU analysis and exploratory EMPIR model"
+type: software
+authors:
+  - family-names: "Zeng"
+    given-names: "Zhaoyang"
+version: "1.0.0-submission"
+date-released: "2026-08-03"
+repository-code: "REPLACE_WITH_GITHUB_REPOSITORY_URL"
+url: "REPLACE_WITH_ZENODO_DOI_URL"
+license: MIT
+keywords:
+  - diabetic foot ulcer
+  - single-cell RNA sequencing
+  - macrophage
+  - systems model
+  - ODE

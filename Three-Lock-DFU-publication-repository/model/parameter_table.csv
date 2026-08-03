@@ -1,0 +1,19 @@
+parameter,meaning,best_value,lower_bound,upper_bound,unit,parameter_origin,identifiability,verification_status
+D,Basal damage input (diabetes),GENERATED_AT_RUNTIME,0.01,0.8,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a1,I -> E feedback,GENERATED_AT_RUNTIME,0.05,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a2,M -> E feedback,GENERATED_AT_RUNTIME,0.05,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a3,E -> M activation,GENERATED_AT_RUNTIME,0.05,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a4,P -> M maintenance,GENERATED_AT_RUNTIME,0.05,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a5,M -> P activation,GENERATED_AT_RUNTIME,0.05,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a6,E -> P direct,GENERATED_AT_RUNTIME,0.05,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a71,E alone -> I (single-lock),GENERATED_AT_RUNTIME,0.01,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a72,E*M -> I (dual-lock synergy),GENERATED_AT_RUNTIME,0.01,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+a73,E*M*P -> I (triple-lock amplification),GENERATED_AT_RUNTIME,0.01,3.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+c1,E decay,GENERATED_AT_RUNTIME,0.05,1.5,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+c2,M decay,GENERATED_AT_RUNTIME,0.05,1.5,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+c3,P decay,GENERATED_AT_RUNTIME,0.05,1.5,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+c4,I decay,GENERATED_AT_RUNTIME,0.05,1.5,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+c5,R decay,GENERATED_AT_RUNTIME,0.05,1.5,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+b0,R basal production,GENERATED_AT_RUNTIME,0.01,0.5,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+b1,I suppression releases R,GENERATED_AT_RUNTIME,0.05,2.0,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN
+r2,R suppresses I,GENERATED_AT_RUNTIME,0.01,1.5,dimensionless,Fitted within exploratory code-defined bounds,GENERATED_AT_RUNTIME,TO_VERIFY_AFTER_RUN

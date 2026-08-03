@@ -1,0 +1,1 @@
+Run code/05_capture_session_info.R after the final successful analysis.

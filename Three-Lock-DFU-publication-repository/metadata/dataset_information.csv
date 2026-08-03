@@ -1,0 +1,2 @@
+repository,accession,dataset_title,species,data_type,tissues,study_use,primary_data_generated_in_this_study,secondary_analysis_generated_in_this_study,source_url,verification_status
+NCBI GEO,GSE165816,Single Cell Transcriptomic Landscape of Diabetic Foot Ulcers,Homo sapiens,scRNA-seq,Foot skin; forearm skin; PBMC,Public input for secondary single-cell analysis,No,Yes,https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE165816,VERIFIED

@@ -1,0 +1,2054 @@
+############################################################
+## DFU 四组单细胞分析整合脚本
+############################################################
+
+##############################
+## 0. 首次安装包：只需运行一次
+##############################
+
+# install.packages(c("Seurat","R.utils","data.table","ggplot2","dplyr","patchwork","tibble","scales","ggrepel"))  # 首次运行时安装 CRAN 包
+# if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")  # 若没有 BiocManager，则先安装
+# if (!requireNamespace("devtools", quietly = TRUE)) install.packages("devtools")  # 若没有 devtools，则先安装
+# devtools::install_github("immunogenomics/harmony")  # 首次运行时安装 Harmony 包
+
+##############################
+## 1. 加载包与固定随机种子
+##############################
+
+library(Seurat)       # 加载 Seurat，用于单细胞数据创建、质控、降维、聚类和差异分析
+library(harmony)      # 加载 harmony，用于基于 PCA 的批次校正
+library(data.table)   # 加载 data.table，用于快速读取 csv/csv.gz/txt 文件
+library(dplyr)        # 加载 dplyr，用于数据整理、筛选、合并和添加列
+library(ggplot2)      # 加载 ggplot2，用于绘图
+library(patchwork)    # 加载 patchwork，用于多图拼接
+library(tibble)       # 加载 tibble，用于 rownames_to_column 等行名转换
+library(scales)       # 加载 scales，用于百分比坐标和标签格式化
+library(ggrepel)      # 加载 ggrepel，用于火山图或 UMAP 标签防重叠
+
+set.seed(1234)        # 固定随机种子，使 UMAP、tSNE 等随机步骤尽量可重复
+
+##############################
+## 2. 路径设置：本地运行时优先修改这里
+##############################
+
+PROJECT_DIR <- "D:/ShengXin/SingleCell/GSE165816"             # 设置项目根目录：你的截图中对应 D:\ShengXin\SingleCell\GSE165816
+COUNTS_DIR  <- file.path(PROJECT_DIR, "GSE165816_")             # 设置原始表达矩阵所在文件夹：你的 counts 文件都在 GSE165816_ 子文件夹内
+CLINIC_FILE <- file.path(PROJECT_DIR, "clinic.txt")             # 设置分组信息文件路径；Windows 若隐藏扩展名，看到的 clinic 通常实际为 clinic.txt
+if (!file.exists(CLINIC_FILE)) CLINIC_FILE <- file.path(PROJECT_DIR, "clinic")  # 若你的文件真实名称没有 .txt，则自动改用 clinic
+OUTDIR      <- file.path(PROJECT_DIR, "FS_DFS_DFU_DFUH_out")    # 设置所有结果的输出目录，会自动在 GSE165816 文件夹下生成
+
+dir.create(OUTDIR, showWarnings = FALSE, recursive = TRUE)    # 如果输出总目录不存在，则自动创建
+
+for (d in c("01_qc","02_dimred_cluster","03_annotation","04_group_DE",
+            "05_celltype_DE","06_composition","07_gene_mapping","08_rds","09_tables")) {  # 定义结果子目录名称
+  dir.create(file.path(OUTDIR, d), showWarnings = FALSE, recursive = TRUE)                 # 逐个创建结果子目录
+}
+
+##############################
+## 3. 全局分析参数：后续主要改这里
+##############################
+
+TARGET_GROUPS <- c("FS","DFS","DFU","DFUH")   # 指定四个目标分组，并固定后续图中显示顺序
+QC_MIN_FEATURE <- 300                          # 每个细胞至少检测到的基因数，低于该值通常视为低质量细胞
+QC_MAX_FEATURE <- 5000                         # 每个细胞最多检测到的基因数，高于该值可能包含双细胞或高转录异常细胞
+QC_MIN_COUNT   <- 1000                         # 每个细胞至少 UMI/count 总数，低于该值通常测序深度不足
+QC_MAX_COUNT_Q <- 0.97                         # 每个样本去掉 nCount_RNA 最高的 3% 细胞，用于减少疑似双细胞影响
+QC_MAX_MT      <- 10                           # 线粒体基因比例上限，单位为百分比
+QC_MAX_HB      <- 3                            # 血红蛋白基因比例上限，单位为百分比
+
+N_PCS      <- 30                               # PCA 计算主成分数量，保留第一份代码中常用的 30
+USE_DIMS   <- 1:24                             # Harmony 后用于邻居图、UMAP 和 tSNE 的维度，保留第一份代码 1:18 的思路
+RESOLUTION <- 0.5                              # 聚类分辨率，数值越大 cluster 越多
+
+DE_LOGFC_GROUP    <- 0.25                      # 整体四组/组间差异分析的 log2FC 阈值
+DE_LOGFC_CELLTYPE <- 0.10                      # 细胞类型内组间差异分析的 log2FC 阈值
+DE_MIN_PCT        <- 0.10                      # 基因至少在任一比较组中达到 10% 表达细胞比例才纳入比较
+MIN_CELLS_TOTAL   <- 20                        # 某个细胞类型总细胞数低于该值时跳过差异分析
+MIN_CELLS_GROUP   <- 3                         # 某个细胞类型内任一组细胞数低于该值时跳过差异分析
+
+GENES_TO_PLOT <- c("FIS1")                     # 设置要映射的基因；可改为 c("TP53","PINK1","BNIP3")
+
+##############################
+## 4. 通用函数：保存图、保存表、兼容 Seurat v5 layers
+##############################
+
+save_plot3 <- function(p, stem, w = 10, h = 7, dpi = 600) {                       # 定义同时保存 PDF、PNG、TIFF 的函数
+  ggsave(paste0(stem, ".pdf"),  plot = p, width = w, height = h, useDingbats = FALSE)  # 保存 PDF 矢量图
+  ggsave(paste0(stem, ".png"),  plot = p, width = w, height = h, dpi = dpi, bg = "white")  # 保存 PNG 图
+  ggsave(paste0(stem, ".tiff"), plot = p, width = w, height = h, dpi = dpi, device = "tiff", compression = "lzw", bg = "white")  # 保存 TIFF 图
+}
+
+save_tbl_txt <- function(df, path) {                                             # 定义保存表格为 txt 的函数
+  data.table::fwrite(as.data.table(df), file = path, sep = "\t", quote = FALSE)  # 使用制表符分隔保存，便于 Excel 和 R 再读取
+}
+
+theme_pub <- theme_classic(base_size = 14) +                                     # 定义适合论文初稿的统一主题
+  theme(panel.border = element_rect(fill = NA, colour = "black", linewidth = 0.4), # 添加黑色边框
+        axis.title = element_text(face = "bold"),                                  # 坐标轴标题加粗
+        plot.title = element_text(face = "bold", hjust = 0.5),                     # 图标题居中并加粗
+        legend.title = element_text(face = "bold"),                                # 图例标题加粗
+        strip.background = element_rect(fill = "grey95", colour = NA),             # 分面标题背景设为浅灰
+        strip.text = element_text(face = "bold"))                                  # 分面标题字体加粗
+
+join_layers_if_needed <- function(obj, assay_use = "RNA") {                      # 定义 Seurat v5 layers 合并函数
+  DefaultAssay(obj) <- assay_use                                                 # 指定默认 assay 为 RNA
+  if ("JoinLayers" %in% getNamespaceExports("SeuratObject")) {                   # 判断 SeuratObject 是否提供 JoinLayers 函数
+    obj <- SeuratObject::JoinLayers(obj, assay = assay_use)                      # 合并 layers，避免 FindMarkers 报 data layers are not joined
+  } else if ("JoinLayers" %in% getNamespaceExports("Seurat")) {                  # 若 JoinLayers 从 Seurat 导出，则使用 Seurat 版本
+    obj <- Seurat::JoinLayers(obj, assay = assay_use)                            # 合并 layers，兼容不同 Seurat 版本
+  }                                                                             # 结束版本判断
+  return(obj)                                                                    # 返回处理后的 Seurat 对象
+}
+
+safe_filename <- function(x) {                                                    # 定义安全文件名转换函数
+  gsub("[^[:alnum:]_\\-]+", "_", x)                                               # 将空格、斜杠、括号等替换为下划线
+}
+
+##############################
+## 5. 读取原始矩阵并创建 Seurat 对象
+##############################
+
+setwd(PROJECT_DIR)                                                               # 将工作目录设置到项目根目录
+
+samples <- list.files(COUNTS_DIR, pattern = "\\.csv(\\.gz)?$", full.names = FALSE) # 读取 counts 文件名，支持 csv 和 csv.gz
+samples <- sort(samples)                                                          # 对样本文件名排序，保证运行顺序稳定
+
+if (length(samples) == 0) {                                                       # 如果没有检测到表达矩阵文件
+  stop("COUNTS_DIR 中未找到 .csv 或 .csv.gz 表达矩阵，请检查 COUNTS_DIR 路径。")      # 停止并提示检查路径
+}
+
+scRNAlist <- lapply(samples, function(pro) {                                      # 对每个样本文件循环创建 Seurat 对象
+  message("正在读取样本文件：", pro)                                                # 在控制台显示当前读取的文件名
+  ct <- data.table::fread(file.path(COUNTS_DIR, pro), data.table = FALSE)          # 读取单个表达矩阵
+  rownames(ct) <- ct[, 1]                                                         # 将第一列基因名设置为行名
+  ct <- ct[, -1, drop = FALSE]                                                     # 删除已经作为行名的第一列
+  sample_id <- sub("\\.csv\\.gz$|\\.csv$", "", pro)                               # 去掉文件后缀，得到与 clinic$orig.ident 对应的样本 ID
+  sce <- CreateSeuratObject(counts = ct,                                          # 使用表达矩阵创建 Seurat 对象
+                            project = sample_id,                                  # 将样本 ID 写入 orig.ident
+                            min.cells = 5,                                        # 至少在 5 个细胞中表达的基因才保留
+                            min.features = QC_MIN_FEATURE)                        # 每个细胞至少检测到 QC_MIN_FEATURE 个基因
+  return(sce)                                                                     # 返回当前样本的 Seurat 对象
+})
+
+names(scRNAlist) <- sapply(scRNAlist, function(x) unique(as.character(x$orig.ident))) # 用 orig.ident 作为 list 名称
+save_tbl_txt(data.frame(file = samples, orig.ident = names(scRNAlist)),            # 保存样本文件名与 orig.ident 对应关系
+             file.path(OUTDIR, "09_tables", "sample_file_to_orig.ident.txt"))       # 指定对应关系表保存路径
+
+##############################
+## 6. 读取 clinic.txt 并写入四组分组信息
+##############################
+
+clinic <- data.table::fread(CLINIC_FILE, data.table = FALSE)                      # 读取分组信息文件
+clinic$orig.ident <- trimws(as.character(clinic$orig.ident))                      # 去除 orig.ident 前后隐藏空格
+clinic$group <- toupper(trimws(as.character(clinic$group)))                       # 将 group 转为大写并去除隐藏空格
+if ("Sample" %in% colnames(clinic)) clinic$Sample <- trimws(as.character(clinic$Sample)) # 如果有 Sample 列，也去除隐藏空格
+
+if (!all(c("orig.ident","group") %in% colnames(clinic))) {                        # 检查 clinic 是否包含必要列
+  stop("clinic.txt 必须至少包含 orig.ident 和 group 两列。")                        # 若缺列则停止
+}
+
+if (!all(TARGET_GROUPS %in% unique(clinic$group))) {                              # 检查 clinic 是否包含 FS、DFS、DFU、DFUH 四组
+  stop(paste0("clinic.txt 中未同时检测到四组：", paste(TARGET_GROUPS, collapse = ", "), 
+              "；当前检测到：", paste(unique(clinic$group), collapse = ", ")))       # 若缺组则停止
+}
+
+scRNAlist <- lapply(scRNAlist, function(seu) {                                    # 对每个样本对象写入 group/Sample 信息
+  this_id <- unique(as.character(seu$orig.ident))                                 # 提取当前 Seurat 对象的 orig.ident
+  hit <- clinic %>% filter(orig.ident == this_id)                                 # 在 clinic 中查找该样本对应行
+  if (nrow(hit) != 1) {                                                           # 如果没有匹配或匹配多行
+    stop(paste0("clinic.txt 中无法唯一匹配样本：", this_id, 
+                "；请检查文件名去掉 .csv.gz 后是否等于 clinic$orig.ident。"))         # 停止并提示修正 orig.ident
+  }
+  seu$group <- factor(hit$group, levels = TARGET_GROUPS)                          # 将四组分组写入当前对象 meta.data
+  if ("Sample" %in% colnames(hit)) seu$Sample <- hit$Sample                       # 如果存在 Sample 列，则同步写入 Sample 信息
+  return(seu)                                                                     # 返回已写入分组信息的对象
+})
+
+##############################
+## 7. 计算线粒体比例和血红蛋白比例
+##############################
+
+HB_genes_ref <- c("HBA1","HBA2","HBB","HBD","HBE1","HBG1","HBG2","HBM","HBQ1","HBZ") # 定义常用血红蛋白相关基因
+
+for (i in seq_along(scRNAlist)) {                                                 # 循环处理每个样本
+  sc <- scRNAlist[[i]]                                                            # 取出当前样本对象
+  sc[["mt_percent"]] <- PercentageFeatureSet(sc, pattern = "^MT-")                # 计算人类线粒体基因比例
+  hb_present <- intersect(HB_genes_ref, rownames(sc))                             # 找出当前数据中实际存在的血红蛋白基因
+  sc[["HB_percent"]] <- if (length(hb_present) > 0) {                             # 判断是否检测到血红蛋白基因
+    PercentageFeatureSet(sc, features = hb_present)                               # 若存在，则计算血红蛋白基因比例
+  } else {                                                                        # 若不存在血红蛋白基因
+    rep(0, ncol(sc))                                                              # 将血红蛋白比例设为 0
+  }
+  scRNAlist[[i]] <- sc                                                            # 将更新后的对象放回列表
+  rm(sc)                                                                          # 删除临时变量，减少内存占用
+}
+
+##############################
+## 8. 质控前小提琴图
+##############################
+
+violin_before <- lapply(scRNAlist, function(x) {                                  # 对每个样本生成质控前小提琴图
+  VlnPlot(x, features = c("nFeature_RNA","nCount_RNA","mt_percent","HB_percent"), # 绘制基因数、UMI数、线粒体比例和血红蛋白比例
+          pt.size = 0.01, ncol = 4) + theme_pub + ggtitle(unique(x$orig.ident))    # 设置点大小、列数、主题和标题
+})
+
+pdf(file.path(OUTDIR, "01_qc", "violin_before_all_samples.pdf"),                  # 打开 PDF 设备保存所有样本质控前图
+    width = 16, height = 4 * length(violin_before))                               # 根据样本数量自动增加 PDF 高度
+for (p in violin_before) print(p)                                                  # 逐个打印小提琴图到 PDF
+dev.off()                                                                         # 关闭 PDF 设备
+
+##############################
+## 9. 按阈值过滤低质量细胞
+##############################
+
+qc_before <- data.frame(orig.ident = sapply(scRNAlist, function(x) unique(x$orig.ident)), # 统计过滤前样本 ID
+                        group = sapply(scRNAlist, function(x) unique(as.character(x$group))), # 统计过滤前样本分组
+                        nCells_before = sapply(scRNAlist, ncol))                    # 统计过滤前细胞数
+
+scRNAlist <- lapply(scRNAlist, function(x) {                                       # 对每个样本分别过滤细胞
+  upper_count <- as.numeric(quantile(x$nCount_RNA, QC_MAX_COUNT_Q))                 # 计算当前样本 UMI 总数的 97% 分位数
+  subset(x, subset = nFeature_RNA > QC_MIN_FEATURE &                               # 保留基因数大于下限的细胞
+           nFeature_RNA < QC_MAX_FEATURE &                                         # 保留基因数小于上限的细胞
+           nCount_RNA > QC_MIN_COUNT &                                             # 保留 UMI/count 大于下限的细胞
+           nCount_RNA < upper_count &                                              # 去掉当前样本 count 最高的少量细胞
+           mt_percent < QC_MAX_MT &                                                # 保留线粒体比例低于阈值的细胞
+           HB_percent < QC_MAX_HB)                                                 # 保留血红蛋白比例低于阈值的细胞
+})
+
+qc_after <- data.frame(orig.ident = sapply(scRNAlist, function(x) unique(x$orig.ident)), # 统计过滤后样本 ID
+                       group = sapply(scRNAlist, function(x) unique(as.character(x$group))), # 统计过滤后样本分组
+                       nCells_after = sapply(scRNAlist, ncol))                    # 统计过滤后细胞数
+
+qc_summary <- left_join(qc_before, qc_after, by = c("orig.ident","group")) %>%     # 合并过滤前后细胞数
+  mutate(retention_rate = nCells_after / nCells_before)                            # 计算细胞保留率
+
+save_tbl_txt(qc_summary, file.path(OUTDIR, "01_qc", "qc_summary_before_after.txt")) # 保存质控统计表
+
+##############################
+## 10. merge 合并四组所有样本
+##############################
+
+sce <- merge(x = scRNAlist[[1]], y = scRNAlist[-1])                                # 合并所有样本为一个 Seurat 对象
+sce$group <- factor(as.character(sce$group), levels = TARGET_GROUPS)               # 重新固定四组顺序
+
+save_tbl_txt(as.data.frame(table(orig.ident = sce$orig.ident, group = sce$group)),  # 保存合并后每个样本在每组中的细胞数
+             file.path(OUTDIR, "09_tables", "cell_number_by_sample_group_after_merge.txt")) # 指定保存路径
+
+violin_after <- VlnPlot(sce, features = c("nFeature_RNA","nCount_RNA","mt_percent","HB_percent"), # 绘制过滤后整体 QC 小提琴图
+                        pt.size = 0.01, ncol = 4) &                                # 设置点大小和每行图数
+  scale_x_discrete(expand = expansion(mult = c(0.08, 0.03))) &                      # 增加 x 轴两侧留白
+  coord_cartesian(clip = "off") &                                                   # 防止坐标轴文字被裁切
+  theme(plot.margin = margin(6, 6, 14, 18, unit = "pt"),                            # 设置图边距
+        axis.text.x = element_text(size = 12, angle = 60, hjust = 1, vjust = 1))     # 调整 x 轴标签角度
+
+save_plot3(violin_after, file.path(OUTDIR, "01_qc", "violin_after_qc"), w = 24, h = 12) # 保存过滤后 QC 图
+
+##############################
+## 11. 归一化、高变基因、标准化、PCA
+##############################
+
+sce <- NormalizeData(sce) %>%                                                       # 对 RNA counts 进行归一化
+  FindVariableFeatures(selection.method = "vst", nfeatures = 3000) %>%              # 筛选 3000 个高变基因
+  ScaleData() %>%                                                                   # 对表达矩阵进行标准化缩放
+  RunPCA(npcs = N_PCS, verbose = TRUE)                                               # 运行 PCA 降维
+
+p_pca_before <- DimPlot(sce, reduction = "pca", group.by = "orig.ident") +          # 绘制按样本着色的 PCA 图
+  ggtitle("PCA before Harmony") + theme_pub                                         # 添加标题和统一主题
+save_plot3(p_pca_before, file.path(OUTDIR, "02_dimred_cluster", "pca_before_harmony"), w = 8, h = 6) # 保存 PCA 图
+
+top15 <- head(VariableFeatures(sce), 15)                                             # 提取前 15 个高变基因
+plot1 <- VariableFeaturePlot(sce)                                                    # 绘制高变基因散点图
+plot2 <- LabelPoints(plot = plot1, points = top15, repel = TRUE, size = 3)           # 给前 15 个高变基因添加标签
+feat_15 <- plot1 + plot2                                                             # 将未标注和标注图拼接
+save_plot3(feat_15, file.path(OUTDIR, "02_dimred_cluster", "variable_features_top15"), w = 15, h = 8) # 保存高变基因图
+
+##############################
+## 12. 细胞周期评分
+##############################
+
+cc <- Seurat::cc.genes.updated.2019                                                  # 使用 Seurat 更新版细胞周期基因集
+s_genes <- CaseMatch(search = cc$s.genes, match = rownames(sce))                     # 匹配当前数据中的 S 期基因
+g2m_genes <- CaseMatch(search = cc$g2m.genes, match = rownames(sce))                 # 匹配当前数据中的 G2/M 期基因
+
+sce <- CellCycleScoring(object = sce,                                                # 对合并对象进行细胞周期评分
+                        s.features = s_genes,                                       # 指定 S 期基因
+                        g2m.features = g2m_genes,                                   # 指定 G2/M 期基因
+                        set.ident = FALSE)                                          # 不把细胞身份强制改成细胞周期阶段
+
+p_cc <- ggplot(sce@meta.data, aes(S.Score, G2M.Score, color = Phase)) +              # 绘制 S.Score 与 G2M.Score 散点图
+  geom_point(size = 0.3, alpha = 0.7) +                                               # 设置点大小和透明度
+  theme_pub + ggtitle("Cell cycle scoring")                                          # 添加主题和标题
+
+save_plot3(p_cc, file.path(OUTDIR, "02_dimred_cluster", "cell_cycle_scatter"), w = 8, h = 7) # 保存细胞周期图
+
+##############################
+## 13. Harmony 去批次
+##############################
+
+scRNA_harmony <- RunHarmony(sce, group.by.vars = "orig.ident")                       # 以样本 orig.ident 为批次变量运行 Harmony 去批次
+
+p_harmony_after <- DimPlot(scRNA_harmony, reduction = "harmony", group.by = "orig.ident") + # 绘制 Harmony 空间中按样本着色的图
+  ggtitle("Harmony after batch correction") + theme_pub                              # 添加标题和主题
+
+p_pca_harmony_compare <- p_pca_before / p_harmony_after                              # 纵向拼接去批次前 PCA 与去批次后 Harmony 图
+save_plot3(p_pca_harmony_compare, file.path(OUTDIR, "02_dimred_cluster", "pca_vs_harmony"), w = 8, h = 13) # 保存对比图
+
+##############################
+## 14. 聚类、UMAP、tSNE
+##############################
+
+p_elbow <- ElbowPlot(scRNA_harmony, ndims = 50, reduction = "harmony") + theme_pub    # 生成 Harmony 维度肘部图
+save_plot3(p_elbow, file.path(OUTDIR, "02_dimred_cluster", "elbowplot_harmony"), w = 8, h = 6) # 保存肘部图
+
+scRNA_harmony <- FindNeighbors(scRNA_harmony, reduction = "harmony", dims = USE_DIMS) %>% # 基于 Harmony 维度构建邻近图
+  FindClusters(resolution = RESOLUTION)                                                # 基于邻近图进行聚类
+
+scRNA_harmony <- RunTSNE(scRNA_harmony, reduction = "harmony", dims = USE_DIMS)        # 基于 Harmony 维度运行 tSNE
+scRNA_harmony <- RunUMAP(scRNA_harmony, reduction = "harmony", dims = USE_DIMS)        # 基于 Harmony 维度运行 UMAP
+
+p_umap_sample <- DimPlot(scRNA_harmony, reduction = "umap", group.by = "orig.ident") + ggtitle("UMAP by sample") + theme_pub # UMAP 按样本着色
+p_umap_group  <- DimPlot(scRNA_harmony, reduction = "umap", group.by = "group") + ggtitle("UMAP by group") + theme_pub        # UMAP 按四组着色
+p_umap_cluster <- DimPlot(scRNA_harmony, reduction = "umap", label = TRUE) + ggtitle("UMAP by cluster") + theme_pub           # UMAP 按 cluster 标注
+p_tsne_sample <- DimPlot(scRNA_harmony, reduction = "tsne", group.by = "orig.ident") + ggtitle("tSNE by sample") + theme_pub  # tSNE 按样本着色
+p_tsne_group  <- DimPlot(scRNA_harmony, reduction = "tsne", group.by = "group") + ggtitle("tSNE by group") + theme_pub        # tSNE 按四组着色
+p_tsne_cluster <- DimPlot(scRNA_harmony, reduction = "tsne", label = TRUE) + ggtitle("tSNE by cluster") + theme_pub           # tSNE 按 cluster 标注
+
+p_dimred <- (p_tsne_sample | p_tsne_group | p_tsne_cluster) / (p_umap_sample | p_umap_group | p_umap_cluster) # 拼接 tSNE 与 UMAP 图
+save_plot3(p_dimred, file.path(OUTDIR, "02_dimred_cluster", "umap_tsne_integrated_4groups"), w = 24, h = 14) # 保存降维图
+
+saveRDS(scRNA_harmony, file.path(OUTDIR, "08_rds", "scRNA_harmony_before_annotation.rds")) # 保存注释前对象
+
+##############################
+## 15. cluster marker 寻找
+##############################
+
+DefaultAssay(scRNA_harmony) <- "RNA"                                                 # 指定默认 assay 为 RNA
+scRNA_harmony <- join_layers_if_needed(scRNA_harmony, assay_use = "RNA")             # Seurat v5 合并 RNA layers，保证差异分析可运行
+
+Idents(scRNA_harmony) <- "seurat_clusters"                                           # 将身份类设置为聚类编号
+
+cluster_markers <- FindAllMarkers(scRNA_harmony,                                     # 对每个 cluster 寻找 marker 基因
+                                  assay = "RNA",                                    # 使用 RNA assay
+                                  only.pos = TRUE,                                  # 只保留相对上调 marker
+                                  min.pct = 0.25,                                   # 至少 25% 细胞表达
+                                  logfc.threshold = 0.25,                            # log2FC 阈值设为 0.25
+                                  test.use = "wilcox")                              # 使用 Wilcoxon 秩和检验
+
+if (!"gene" %in% colnames(cluster_markers)) {                                        # 如果结果没有 gene 列
+  cluster_markers <- cluster_markers %>% rownames_to_column("gene")                  # 将行名转换为 gene 列
+}
+
+cluster_markers_sig <- cluster_markers %>% filter(p_val_adj < 0.05)                 # 根据校正 P 值筛选显著 marker
+top10 <- cluster_markers %>% group_by(cluster) %>% slice_max(order_by = avg_log2FC, n = 10, with_ties = FALSE) # 每个 cluster 取 top10 marker
+
+save_tbl_txt(cluster_markers, file.path(OUTDIR, "03_annotation", "all_cluster_markers.txt"))       # 保存全部 cluster marker
+save_tbl_txt(cluster_markers_sig, file.path(OUTDIR, "03_annotation", "all_cluster_markers_padj005.txt")) # 保存显著 cluster marker
+save_tbl_txt(top10, file.path(OUTDIR, "03_annotation", "top10_markers_each_cluster.txt"))          # 保存每个 cluster top10 marker
+
+p_heat <- DoHeatmap(scRNA_harmony, features = unique(top10$gene)) + NoLegend()       # 绘制 top10 marker 热图
+save_plot3(p_heat, file.path(OUTDIR, "03_annotation", "top10_marker_heatmap"), w = 20, h = 20) # 保存 marker 热图
+
+##############################
+## 16. 手动细胞注释：保留第一份代码的 marker 体系
+##############################
+
+Fibro       <- c("DCN","CFD")                                                       # 成纤维细胞 marker
+SMCs        <- c("TAGLN","ACTA2")                                                   # 平滑肌细胞 marker
+CD14Mono    <- c("CD14","S100A9","ITGAM")                                           # CD14 单核细胞 marker
+VasEndo     <- c("ACKR1")                                                           # 血管内皮细胞 marker
+TLympho     <- c("CD3D")                                                            # T 淋巴细胞 marker
+DiffKera    <- c("KRT1","KRT10")                                                    # 分化角质形成细胞 marker
+BasalKera   <- c("KRT5","KRT14")                                                    # 基底角质形成细胞 marker
+HEFibro     <- c("DCN","CFD","CHI3L1")                                             # 炎症/高表达成纤维细胞 marker
+BLympho     <- c("MS4A1","CD79A","CD79B","CD74","CD19","TCL1A","IGHM","IGHD","CD27","IGHG1","IGHA1","MZB1","XBP1","SDC1","JCHAIN","PRDM1") # B 细胞/浆细胞相关 marker
+M1Macro     <- c("IL1B","TNF","CXCL8","CXCL10","CCL3","PTGS2")                    # M1 样巨噬细胞 marker
+NK          <- c("NCAM1","CCL5")                                                    # NK 细胞 marker
+NKT         <- c("CCL5")                                                            # NKT 相关 marker
+M2Macro     <- c("MRC1","CD163","MSR1","C1QA","C1QB","C1QC","TREM2")             # M2 样巨噬细胞 marker
+CD16Mono    <- c("FCGR3A")                                                          # CD16 单核细胞 marker
+Melanocytes <- c("MLANA")                                                           # 黑色素细胞 marker
+Schwann     <- c("CDH19")                                                           # 施万细胞 marker
+Mast        <- c("TPSAB1")                                                          # 肥大细胞 marker
+SweatSeba   <- c("DCD")                                                             # 汗腺/皮脂腺相关 marker
+LymphEndo   <- c("CCL21")                                                           # 淋巴内皮细胞 marker
+Erythro     <- c("HBB")                                                             # 红细胞 marker
+Plasma      <- c("MZB1")                                                            # 浆细胞 marker
+DCs         <- c("GZMB","IRF8")                                                     # 树突状细胞相关 marker
+
+markerss <- c(Fibro,SMCs,CD14Mono,VasEndo,TLympho,DiffKera,BasalKera,HEFibro,BLympho, # 合并所有 marker
+              M1Macro,NK,NKT,M2Macro,CD16Mono,Melanocytes,Schwann,Mast,SweatSeba,     # 继续合并 marker
+              LymphEndo,Erythro,Plasma,DCs)                                           # 继续合并 marker
+
+markerss <- unique(markerss[markerss %in% rownames(scRNA_harmony)])                 # 只保留数据中实际存在的 marker
+
+p_dot_cluster <- DotPlot(scRNA_harmony, features = markerss, group.by = "seurat_clusters") + # 按 cluster 展示 marker 点图
+  RotatedAxis() + theme_pub + labs(x = NULL, y = NULL)                              # 旋转坐标轴并套用主题
+save_plot3(p_dot_cluster, file.path(OUTDIR, "03_annotation", "marker_dotplot_by_cluster"), w = 35, h = 10) # 保存 cluster marker 点图
+
+## 重要：第一次运行到这里后，请根据 marker_dotplot_by_cluster.pdf 手动修改下面这个向量。
+## 如果 cluster 数目和下面标签数不一致，代码会自动先用 Cluster_0、Cluster_1 继续跑，避免流程中断。
+## 你确认注释后，应把 CLUSTER_LABELS 改成与 levels(scRNA_harmony$seurat_clusters) 完全一致的细胞类型标签。
+
+CLUSTER_LABELS <- c("SMCs","Fibro","Fibro","VasEndo","TLympho",
+                    "Fibro","SMCs","Macrophage","DiffKera",
+                    "BasalKera","SMCs","DiffKera","BLympho","Fibro",
+                    "BLympho","DiffKera","DiffKera",
+                    "BasalKera","TLympho")                         # 这里沿用第一份代码中的不细分注释方案
+
+cluster_levels <- levels(factor(scRNA_harmony$seurat_clusters))                    # 获取当前实际 cluster 水平
+if (length(CLUSTER_LABELS) == length(cluster_levels)) {                            # 如果标签数与 cluster 数一致
+  names(CLUSTER_LABELS) <- cluster_levels                                          # 将 cluster 编号作为标签向量名称
+  scRNA_harmony$celltype <- unname(CLUSTER_LABELS[as.character(scRNA_harmony$seurat_clusters)]) # 根据 cluster 映射细胞类型
+} else {                                                                          # 如果标签数与 cluster 数不一致
+  warning("CLUSTER_LABELS 长度与当前 cluster 数不一致，暂时使用 Cluster_编号 作为 celltype；请根据 marker 点图手动修正。") # 发出警告
+  scRNA_harmony$celltype <- paste0("Cluster_", as.character(scRNA_harmony$seurat_clusters)) # 暂时使用 cluster 编号作为 celltype
+}
+
+scRNA_harmony$celltype <- factor(scRNA_harmony$celltype)                           # 将 celltype 转为因子变量
+
+p_dot_celltype <- DotPlot(scRNA_harmony, features = markerss, group.by = "celltype") + # 按 celltype 展示 marker 点图
+  RotatedAxis() + theme_pub + labs(x = NULL, y = NULL)                              # 旋转坐标轴并套用主题
+save_plot3(p_dot_celltype, file.path(OUTDIR, "03_annotation", "marker_dotplot_by_celltype"), w = 18, h = 10) # 保存 celltype marker 点图
+
+p_celltype_umap <- DimPlot(scRNA_harmony, group.by = "celltype", label = TRUE, reduction = "umap") + # 绘制细胞类型 UMAP
+  ggtitle("Cell type annotation") + theme_pub                                      # 添加标题和主题
+save_plot3(p_celltype_umap, file.path(OUTDIR, "03_annotation", "celltype_umap"), w = 12, h = 10) # 保存细胞类型 UMAP
+
+saveRDS(scRNA_harmony, file.path(OUTDIR, "08_rds", "scRNA_harmony_annotated_4groups.rds")) # 保存注释后的 Seurat 对象
+
+##############################
+## 17. 四组细胞组成统计与堆叠图
+##############################
+
+meta_comp <- data.frame(group = factor(as.character(scRNA_harmony$group), levels = TARGET_GROUPS), # 提取四组信息
+                        celltype = as.character(scRNA_harmony$celltype),                            # 提取细胞类型信息
+                        orig.ident = as.character(scRNA_harmony$orig.ident),                         # 提取样本 ID
+                        stringsAsFactors = FALSE)                                                    # 禁止字符串自动转因子
+
+tab_n <- as.data.frame(table(group = meta_comp$group, celltype = meta_comp$celltype), stringsAsFactors = FALSE) # 统计 group × celltype 细胞数
+colnames(tab_n) <- c("group","celltype","n")                                          # 重命名统计表列名
+tab_n$n <- as.integer(tab_n$n)                                                        # 将细胞数转为整数
+tab_n <- tab_n %>% filter(n > 0)                                                       # 去掉细胞数为 0 的组合
+tab_n$group <- factor(tab_n$group, levels = TARGET_GROUPS)                             # 固定四组显示顺序
+tab_n <- tab_n %>% group_by(group) %>% mutate(group_total = sum(n), prop = n / group_total) %>% ungroup() # 计算每组总细胞数和比例
+
+celltype_order <- tab_n %>% group_by(celltype) %>% summarise(total_n = sum(n), .groups = "drop") %>% # 计算每种细胞类型总数
+  arrange(desc(total_n)) %>% pull(celltype)                                           # 按总细胞数从大到小排列细胞类型
+tab_n$celltype <- factor(tab_n$celltype, levels = celltype_order)                     # 固定细胞类型堆叠顺序
+
+save_tbl_txt(tab_n, file.path(OUTDIR, "06_composition", "celltype_composition_4groups.txt")) # 保存四组细胞组成表
+
+p_bar_n <- ggplot(tab_n, aes(x = group, y = n, fill = celltype)) +                    # 初始化细胞数堆叠柱状图
+  geom_col(width = 0.78, color = "black", linewidth = 0.15) +                         # 绘制堆叠柱
+  theme_pub +                                                                         # 使用统一主题
+  labs(x = NULL, y = "Number of cells", title = "Cell-type counts in four groups")    # 设置标题和坐标轴
+
+save_plot3(p_bar_n, file.path(OUTDIR, "06_composition", "celltype_composition_count_4groups"), w = 12, h = 10) # 保存细胞数图
+
+p_bar_prop <- ggplot(tab_n, aes(x = group, y = prop, fill = celltype)) +              # 初始化细胞比例堆叠柱状图
+  geom_col(width = 0.78, color = "black", linewidth = 0.15) +                         # 绘制堆叠比例柱
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +                         # 将 y 轴格式化为百分比
+  theme_pub +                                                                         # 使用统一主题
+  labs(x = NULL, y = "Proportion of cells", title = "Cell-type proportions in four groups") # 设置标题和坐标轴
+
+save_plot3(p_bar_prop, file.path(OUTDIR, "06_composition", "celltype_composition_prop_4groups"), w = 12, h = 10) # 保存细胞比例图
+
+p_umap_split_group <- DimPlot(scRNA_harmony, reduction = "umap", group.by = "celltype", # 绘制按四组分面的 UMAP
+                              split.by = "group", ncol = 4, label = FALSE, pt.size = 0.35) + # 每组一个分面
+  ggtitle("UMAP split by four groups") + theme_pub                                   # 添加标题和主题
+save_plot3(p_umap_split_group, file.path(OUTDIR, "06_composition", "umap_celltype_split_by_4groups"), w = 20, h = 8) # 保存四组分面 UMAP
+
+
+##############################
+# 0. 加载包
+##############################
+library(Seurat)
+library(SeuratObject)
+library(harmony)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(tibble)
+library(scales)
+library(ggrepel)
+library(data.table)
+library(ggrastr)
+
+set.seed(1234)
+
+##############################
+# 路径与参数
+##############################
+PROJECT_DIR   <- "D:/ShengXin/SingleCell/GSE165816"
+OUTDIR        <- file.path(PROJECT_DIR, "FS_DFS_DFU_DFUH_out")
+MACRO_DIR     <- file.path(OUTDIR, "10_macrophage")
+TARGET_GROUPS <- c("FS","DFS","DFU","DFUH")
+
+# 从 RDS 恢复（如需要）：
+# scRNA_harmony <- readRDS(file.path(OUTDIR, "08_rds", "scRNA_harmony_annotated_4groups_final.rds"))
+
+for (d in c("10_macrophage","11_EMPIR_scores","12_correlation",
+            "13_subclusters","14_AUCell","15_monocle3",
+            "16_cellchat","17_ODE_input")) {
+  dir.create(file.path(OUTDIR, d), showWarnings = FALSE, recursive = TRUE)
+}
+
+##############################
+# 通用函数
+##############################
+save_plot3 <- function(p, stem, w = 10, h = 7, dpi = 600) {
+  ggsave(paste0(stem, ".pdf"),  plot = p, width = w, height = h, useDingbats = FALSE)
+  ggsave(paste0(stem, ".png"),  plot = p, width = w, height = h, dpi = dpi, bg = "white")
+  ggsave(paste0(stem, ".tiff"), plot = p, width = w, height = h,
+         dpi = dpi, device = "tiff", compression = "lzw", bg = "white")
+}
+save_tbl_txt <- function(df, path) {
+  data.table::fwrite(as.data.table(df), file = path, sep = "\t", quote = FALSE)
+}
+theme_pub <- theme_classic(base_size = 14) +
+  theme(panel.border     = element_rect(fill = NA, colour = "black", linewidth = 0.4),
+        axis.title       = element_text(face = "bold"),
+        plot.title       = element_text(face = "bold", hjust = 0.5),
+        legend.title     = element_text(face = "bold"),
+        strip.background = element_rect(fill = "grey95", colour = NA),
+        strip.text       = element_text(face = "bold"))
+join_layers_if_needed <- function(obj, assay_use = "RNA") {
+  DefaultAssay(obj) <- assay_use
+  if ("JoinLayers" %in% getNamespaceExports("SeuratObject")) {
+    obj <- SeuratObject::JoinLayers(obj, assay = assay_use)
+  }
+  return(obj)
+}
+safe_filename <- function(x) gsub("[^[:alnum:]_\\-]+", "_", x)
+filter_genes <- function(genes, obj) {
+  present <- genes[genes %in% rownames(obj)]
+  missing <- genes[!genes %in% rownames(obj)]
+  if (length(missing) > 0) message("  未检测到：", paste(missing, collapse = ", "))
+  return(present)
+}
+
+
+############################################################
+# 步骤 3：巨噬细胞提取与重聚类
+############################################################
+
+MACRO_CELLTYPES <- c("Macrophage")   # 你的全局注释标签
+
+macro_cells <- colnames(scRNA_harmony)[scRNA_harmony$celltype %in% MACRO_CELLTYPES]
+message("巨噬细胞总数：", length(macro_cells))
+if (length(macro_cells) < 50) stop("巨噬细胞数量不足，请检查注释标签。")
+
+macro <- subset(scRNA_harmony, cells = macro_cells)
+macro$group <- factor(as.character(macro$group), levels = TARGET_GROUPS)
+
+# 独立预处理
+macro <- NormalizeData(macro) %>%
+  FindVariableFeatures(selection.method = "vst", nfeatures = 2000) %>%
+  ScaleData(vars.to.regress = c("mt_percent","S.Score","G2M.Score")) %>%
+  RunPCA(npcs = 30, verbose = TRUE)
+
+# Harmony 去批次
+macro <- RunHarmony(macro, group.by.vars = "orig.ident",
+                    reduction = "pca", reduction.save = "harmony_macro")
+
+# UMAP + 聚类
+macro <- FindNeighbors(macro, reduction = "harmony_macro", dims = 1:15) %>%
+  RunUMAP(reduction = "harmony_macro", dims = 1:15, reduction.name = "umap_macro") %>%
+  FindClusters(resolution = 0.5)
+
+macro$macro_clusters <- Idents(macro)
+
+p1 <- DimPlot(macro, reduction = "umap_macro", group.by = "macro_clusters", label = TRUE) +
+  theme_pub + ggtitle("Macrophage clusters")
+p2 <- DimPlot(macro, reduction = "umap_macro", group.by = "group") +
+  theme_pub + ggtitle("Macrophage by group")
+save_plot3(p1 | p2, file.path(MACRO_DIR, "macro_umap_cluster_group"), w = 16, h = 7)
+
+saveRDS(macro, file.path(OUTDIR, "08_rds", "macrophage_subset.rds"))
+
+############################################################
+# 步骤 3b：巨噬细胞功能亚群注释
+############################################################
+
+macro_subtype_markers <- list(
+  Inflam_Mac   = c("IL1B", "TNF", "CXCL8", "CCL3", "CCL4", "IL6", 
+                   "PTGS2", "NFKBIA", "FCN1", "S100A8"),
+  Resident_Mac = c("LYVE1", "FOLR2", "CD163", "MRC1", "MAF", 
+                   "STAB1", "F13A1", "SELENOP", "SLC40A1", "TIMD4"),
+  SPP1_Mac     = c("SPP1", "FABP5", "APOE", "APOC1", "GPNMB", 
+                   "TREM2", "CD9", "LGALS3", "CTSD", "MMP9"),
+  Prolif_Mac   = c("MKI67", "TOP2A", "STMN1", "HMGB2", "CDK1", 
+                   "PCNA", "TYMS", "RRM2", "BIRC5", "UBE2C"),
+  IFN_Mac      = c("ISG15", "IFIT1", "IFIT3", "MX1", "IFI44L", 
+                   "OAS1", "RSAD2", "IFI6", "CXCL10", "GBP1"),
+  C1Q_Mac      = c("C1QA", "C1QB", "C1QC", "HLA-DRA", "HLA-DRB1", 
+                   "CD74", "VSIG4", "AXL", "MERTK", "GAS6")
+)
+
+macro_subtype_markers <- lapply(macro_subtype_markers, function(genes) {
+  genes[genes %in% rownames(macro)]
+})
+macro_subtype_markers <- macro_subtype_markers[sapply(macro_subtype_markers, length) >= 2]
+
+message("=== 亚群注释基因集 ===")
+for (nm in names(macro_subtype_markers)) {
+  message("  ", nm, ": ", length(macro_subtype_markers[[nm]]), " genes")
+}
+
+# DotPlot 辅助判断
+all_sub_markers <- unique(unlist(macro_subtype_markers))
+p_dot_sub <- DotPlot(macro, features = all_sub_markers,
+                     group.by = "macro_clusters") +
+  RotatedAxis() + theme_pub + labs(x = NULL, y = NULL) +
+  ggtitle("Macrophage subtype markers by cluster")
+save_plot3(p_dot_sub, file.path(MACRO_DIR, "macro_subtype_marker_dotplot"), w = 45, h = 20)
+
+# AddModuleScore 打分
+for (st in names(macro_subtype_markers)) {
+  macro <- AddModuleScore(macro, features = list(macro_subtype_markers[[st]]),
+                          name = paste0("subscore_", st), seed = 1234)
+}
+
+subscore_cols <- grep("^subscore_", colnames(macro@meta.data), value = TRUE)
+
+# 亚群得分 UMAP
+score_plots <- lapply(subscore_cols, function(sc) {
+  FeaturePlot(macro, features = sc, reduction = "umap_macro",
+              min.cutoff = "q05", max.cutoff = "q95",
+              order = TRUE, raster = TRUE, pt.size = 0.3) + theme_pub
+})
+p_score_all <- wrap_plots(score_plots, ncol = 3)
+save_plot3(p_score_all, file.path(MACRO_DIR, "macro_subtype_scores_umap"), w = 18, h = 12)
+
+# 半自动注释：每个细胞取得分最高的亚型
+score_mat_sub <- macro@meta.data[, subscore_cols]
+colnames(score_mat_sub) <- gsub("^subscore_|1$", "", colnames(score_mat_sub))
+macro$macro_subtype <- colnames(score_mat_sub)[apply(score_mat_sub, 1, which.max)]
+
+# cluster x subtype 交叉表
+cluster_subtype_tab <- table(macro$macro_clusters, macro$macro_subtype)
+print(cluster_subtype_tab)
+save_tbl_txt(as.data.frame.matrix(cluster_subtype_tab) %>%
+               rownames_to_column("cluster"),
+             file.path(MACRO_DIR, "cluster_vs_subtype_crosstab.txt"))
+
+# ================================================================
+# 手动注释（可选）：根据 DotPlot + 交叉表修改
+# MACRO_CLUSTER_LABELS <- c("0" = "Inflam_Mac",
+#                            "1" = "Resident_Mac",
+#                            "2" = "SPP1_Mac",
+#                            "3" = "Inflam_Mac",
+#                            "4" = "Phago_Mac",
+#                            "5" = "Prolif_Mac")
+# macro$macro_subtype <- MACRO_CLUSTER_LABELS[as.character(macro$macro_clusters)]
+# ================================================================
+
+macro$macro_subtype <- factor(macro$macro_subtype)
+
+# 亚群可视化
+p_subtype_umap <- DimPlot(macro, reduction = "umap_macro",
+                          group.by = "macro_subtype", label = TRUE) +
+  theme_pub + ggtitle("Macrophage subtypes")
+p_subtype_group <- DimPlot(macro, reduction = "umap_macro",
+                           group.by = "macro_subtype", split.by = "group",
+                           ncol = 4, label = FALSE, pt.size = 0.3) +
+  theme_pub + ggtitle("Macrophage subtypes by group")
+save_plot3(p_subtype_umap,  file.path(MACRO_DIR, "macro_subtype_umap"), w = 10, h = 8)
+save_plot3(p_subtype_group, file.path(MACRO_DIR, "macro_subtype_split_group"), w = 20, h = 7)
+
+# 亚群组成统计
+subtype_comp <- as.data.frame(table(group = macro$group, subtype = macro$macro_subtype))
+subtype_comp <- subtype_comp %>% filter(Freq > 0) %>%
+  group_by(group) %>% mutate(prop = Freq / sum(Freq)) %>% ungroup()
+save_tbl_txt(subtype_comp, file.path(MACRO_DIR, "macro_subtype_composition.txt"))
+
+p_comp_sub <- ggplot(subtype_comp, aes(x = group, y = prop, fill = subtype)) +
+  geom_col(width = 0.78, color = "black", linewidth = 0.15) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  theme_pub + labs(x = NULL, y = "Proportion", title = "Macrophage subtype proportions")
+save_plot3(p_comp_sub, file.path(MACRO_DIR, "macro_subtype_composition_bar"), w = 10, h = 8)
+
+saveRDS(macro, file.path(OUTDIR, "08_rds", "macrophage_annotated.rds"))
+
+
+############################################################
+# 步骤 4：E/M/P/I/R 评分
+############################################################
+
+E_genes <- c("HIF1A","HMGB1","S100A8","S100A9","S100A12","AGER",
+             "TLR2","TLR4","IL1B","TNF","IL6","NFKB1","RELA",
+             "VEGFA","CXCL2","CXCL3")
+M_genes_pos <- c("SLC2A1","HK2","HK3","PFKFB3","PKM","LDHA",
+                 "SLC16A3","PDK1","ACOD1")
+M_genes_neg <- c("SDHA","SDHB","IDH2","OGDH","CS","PPARGC1A","PPARGC1B")
+P_genes <- c("KDM6B","KAT2A","KAT2B","BRD4","EZH2","DNMT3A",
+             "HDAC9","SETDB1","ARID1A","SMARCA4")
+I_genes <- c("NLRP3","CASP1","IL1B","TNF","CXCL8","CXCL10",
+             "CCL2","CCL3","CCL4","NOS2","CD86","PTGS2","IL18")
+R_genes <- c("ARG1","MRC1","CD163","IL10","TGFB1","MERTK",
+             "STAB1","MSR1","FOLR2","LYVE1","MAF","PPARG")
+filter_genes <- function(genes, obj) {
+  genes[genes %in% rownames(obj)]
+}
+message("=== EMPIR 基因集过滤 ===")
+message("E genes:");  E_use      <- filter_genes(E_genes, macro)
+message("M+ genes:"); M_pos_use  <- filter_genes(M_genes_pos, macro)
+message("M- genes:"); M_neg_use  <- filter_genes(M_genes_neg, macro)
+message("P genes:");  P_use      <- filter_genes(P_genes, macro)
+message("I genes:");  I_use      <- filter_genes(I_genes, macro)
+message("R genes:");  R_use      <- filter_genes(R_genes, macro)
+
+# 计算 Module Score
+macro <- AddModuleScore(macro, features = list(E_use),      name = "E_score",     seed = 1234)
+macro <- AddModuleScore(macro, features = list(M_pos_use),  name = "M_pos_score", seed = 1234)
+macro <- AddModuleScore(macro, features = list(M_neg_use),  name = "M_neg_score", seed = 1234)
+macro <- AddModuleScore(macro, features = list(P_use),      name = "P_score",     seed = 1234)
+macro <- AddModuleScore(macro, features = list(I_use),      name = "I_score",     seed = 1234)
+macro <- AddModuleScore(macro, features = list(R_use),      name = "R_score",     seed = 1234)
+
+# M score = M_pos - M_neg
+macro$M_score1 <- macro$M_pos_score1 - macro$M_neg_score1
+
+# 归一化到 0-1
+minmax_norm <- function(x) {
+  rng <- range(x, na.rm = TRUE)
+  if (rng[2] == rng[1]) return(rep(0.5, length(x)))
+  (x - rng[1]) / (rng[2] - rng[1])
+}
+macro$E_norm <- minmax_norm(macro$E_score1)
+macro$M_norm <- minmax_norm(macro$M_score1)
+macro$P_norm <- minmax_norm(macro$P_score1)
+macro$I_norm <- minmax_norm(macro$I_score1)
+macro$R_norm <- minmax_norm(macro$R_score1)
+
+scores       <- c("E_norm","M_norm","P_norm","I_norm","R_norm")
+score_labels <- c("E (microenvironment)","M (metabolic lock)",
+                  "P (epigenetic lock)","I (pro-inflammatory)","R (repair)")
+
+# 4a. 小提琴图
+vln_list <- lapply(seq_along(scores), function(i) {
+  VlnPlot(macro, features = scores[i], group.by = "group", pt.size = 0) +
+    theme_pub + ggtitle(score_labels[i]) +
+    ylab("Normalized score") + xlab(NULL) + NoLegend()
+})
+p_vln_empir <- wrap_plots(vln_list, ncol = 5)
+save_plot3(p_vln_empir, file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_violin_4groups"),
+           w = 25, h = 6)
+
+# 4b. UMAP 叠加评分
+feat_list <- lapply(scores, function(sc) {
+  FeaturePlot(macro, features = sc, reduction = "umap_macro",
+              min.cutoff = "q05", max.cutoff = "q95",
+              order = TRUE, raster = TRUE, pt.size = 0.3) + theme_pub
+})
+p_feat_empir <- wrap_plots(feat_list, ncol = 5)
+save_plot3(p_feat_empir, file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_featureplot_umap"),
+           w = 25, h = 6)
+
+# 4c. 四组 FeaturePlot 分面
+for (i in seq_along(scores)) {
+  p_split <- FeaturePlot(macro, features = scores[i], reduction = "umap_macro",
+                         split.by = "group",
+                         min.cutoff = "q05", max.cutoff = "q95",
+                         order = TRUE, raster = TRUE, pt.size = 0.3,
+                         ncol = 4) & theme_pub
+  save_plot3(p_split, file.path(OUTDIR, "11_EMPIR_scores",
+                                paste0("EMPIR_", scores[i], "_split_by_group")),
+             w = 20, h = 6)
+}
+
+# 4d. 箱线图
+empir_meta <- macro@meta.data %>%
+  select(group, E_norm, M_norm, P_norm, I_norm, R_norm) %>%
+  tidyr::pivot_longer(cols = -group, names_to = "score", values_to = "value") %>%
+  mutate(score = factor(score, levels = scores, labels = score_labels))
+
+p_box <- ggplot(empir_meta, aes(x = group, y = value, fill = group)) +
+  geom_boxplot(outlier.size = 0.3, width = 0.6) +
+  facet_wrap(~ score, nrow = 1, scales = "free_y") +
+  theme_pub + labs(x = NULL, y = "Normalized score") +
+  ggtitle("E/M/P/I/R scores across four groups") + NoLegend()
+save_plot3(p_box, file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_boxplot_4groups"),
+           w = 25, h = 6)
+
+# 4e. 保存单细胞评分表
+save_tbl_txt(macro@meta.data %>%
+               select(group, orig.ident, macro_clusters, macro_subtype,
+                      E_norm, M_norm, P_norm, I_norm, R_norm),
+             file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_scores_per_cell.txt"))
+
+# ============================================================
+# 4f. EMPIR 评分按亚群 x 组 交叉统计 <-- 插入位置在这里
+# ============================================================
+empir_subtype_group <- macro@meta.data %>%
+  group_by(macro_subtype, group) %>%
+  summarise(n = n(),
+            across(all_of(scores), list(mean = mean, median = median, sd = sd),
+                   .names = "{.col}_{.fn}"),
+            .groups = "drop")
+save_tbl_txt(empir_subtype_group,
+             file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_by_subtype_and_group.txt"))
+
+# 按亚群分面的 EMPIR 箱线图（四组着色）
+empir_subtype_long <- macro@meta.data %>%
+  select(group, macro_subtype, all_of(scores)) %>%
+  tidyr::pivot_longer(cols = all_of(scores), names_to = "score", values_to = "value") %>%
+  mutate(score = factor(score, levels = scores, labels = score_labels))
+
+p_empir_subtype <- ggplot(empir_subtype_long,
+                          aes(x = macro_subtype, y = value, fill = group)) +
+  geom_boxplot(outlier.size = 0.2, width = 0.7, position = position_dodge(0.8)) +
+  facet_wrap(~ score, nrow = 1, scales = "free_y") +
+  theme_pub +
+  labs(x = NULL, y = "Normalized score",
+       title = "EMPIR scores by macrophage subtype and group") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+save_plot3(p_empir_subtype,
+           file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_boxplot_subtype_x_group"),
+           w = 28, h = 7)
+
+# 亚群均值热图
+empir_subtype_mean <- macro@meta.data %>%
+  group_by(macro_subtype) %>%
+  summarise(across(all_of(scores), mean), .groups = "drop")
+save_tbl_txt(empir_subtype_mean,
+             file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_mean_by_subtype.txt"))
+
+heatmap_mat <- as.matrix(empir_subtype_mean[, -1])
+rownames(heatmap_mat) <- empir_subtype_mean$macro_subtype
+colnames(heatmap_mat) <- score_labels
+
+hm_df <- as.data.frame(as.table(heatmap_mat)) %>%
+  rename(subtype = Var1, score = Var2, value = Freq)
+p_hm <- ggplot(hm_df, aes(x = score, y = subtype, fill = value)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(value, 3)), size = 3.5) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = 0.5) +
+  theme_pub + labs(x = NULL, y = NULL, fill = "Mean score",
+                   title = "EMPIR profile by macrophage subtype") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+save_plot3(p_hm, file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_heatmap_by_subtype"),
+           w = 10, h = 7)
+
+
+############################################################
+# 步骤 5：组间比较（统计检验）
+############################################################
+
+# 5a. Kruskal-Wallis
+kw_results <- lapply(scores, function(sc) {
+  kw <- kruskal.test(macro@meta.data[[sc]] ~ macro@meta.data$group)
+  data.frame(score = sc, statistic = kw$statistic, p.value = kw$p.value)
+}) %>% bind_rows()
+
+# 5b. Wilcoxon 两两比较
+pairs <- combn(TARGET_GROUPS, 2, simplify = FALSE)
+wilcox_results <- lapply(scores, function(sc) {
+  lapply(pairs, function(pair) {
+    g1_vals <- macro@meta.data[[sc]][macro$group == pair[1]]
+    g2_vals <- macro@meta.data[[sc]][macro$group == pair[2]]
+    wt <- wilcox.test(g1_vals, g2_vals)
+    data.frame(score = sc, group1 = pair[1], group2 = pair[2],
+               W = wt$statistic, p.value = wt$p.value,
+               median_g1 = median(g1_vals), median_g2 = median(g2_vals),
+               effect = median(g1_vals) - median(g2_vals))
+  }) %>% bind_rows()
+}) %>% bind_rows()
+wilcox_results$p.adj <- p.adjust(wilcox_results$p.value, method = "bonferroni")
+
+save_tbl_txt(kw_results,     file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_KruskalWallis.txt"))
+save_tbl_txt(wilcox_results, file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_Wilcoxon_pairwise.txt"))
+
+# 5c. 汇总表
+empir_summary <- macro@meta.data %>%
+  group_by(group) %>%
+  summarise(n_cells = n(),
+            across(all_of(scores), list(mean = mean, median = median, sd = sd),
+                   .names = "{.col}_{.fn}"),
+            .groups = "drop")
+save_tbl_txt(empir_summary, file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_group_summary.txt"))
+
+# 5d. 亚群内组间比较
+wilcox_subtype <- list()
+for (st in levels(macro$macro_subtype)) {
+  sub_st <- macro@meta.data %>% filter(macro_subtype == st)
+  if (nrow(sub_st) < 20) next
+  for (sc in scores) {
+    for (pair in pairs) {
+      g1_vals <- sub_st[[sc]][sub_st$group == pair[1]]
+      g2_vals <- sub_st[[sc]][sub_st$group == pair[2]]
+      if (length(g1_vals) < 3 || length(g2_vals) < 3) next
+      wt <- tryCatch(wilcox.test(g1_vals, g2_vals), error = function(e) NULL)
+      if (!is.null(wt)) {
+        wilcox_subtype[[length(wilcox_subtype) + 1]] <- data.frame(
+          subtype = st, score = sc,
+          group1 = pair[1], group2 = pair[2],
+          p.value = wt$p.value,
+          median_g1 = median(g1_vals), median_g2 = median(g2_vals),
+          effect = median(g1_vals) - median(g2_vals))
+      }
+    }
+  }
+}
+if (length(wilcox_subtype) > 0) {
+  wilcox_subtype_df <- bind_rows(wilcox_subtype)
+  wilcox_subtype_df$p.adj <- p.adjust(wilcox_subtype_df$p.value, method = "BH")
+  save_tbl_txt(wilcox_subtype_df,
+               file.path(OUTDIR, "11_EMPIR_scores", "EMPIR_Wilcoxon_within_subtype.txt"))
+}
+
+
+############################################################
+# 步骤 6：相关性分析
+############################################################
+
+# 6a. 细胞水平 Spearman 相关性矩阵
+score_mat <- macro@meta.data[, scores]
+cor_mat   <- cor(score_mat, method = "spearman")
+pval_mat  <- matrix(NA, 5, 5, dimnames = list(scores, scores))
+for (i in 1:5) {
+  for (j in 1:5) {
+    if (i != j) {
+      ct <- cor.test(score_mat[[i]], score_mat[[j]], method = "spearman")
+      pval_mat[i, j] <- ct$p.value
+    } else {
+      pval_mat[i, j] <- 0
+    }
+  }
+}
+
+cor_df <- as.data.frame(as.table(cor_mat)) %>%
+  rename(Score1 = Var1, Score2 = Var2, rho = Freq)
+p_cor <- ggplot(cor_df, aes(Score1, Score2, fill = rho)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(rho, 2)), size = 4) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = 0, limits = c(-1, 1)) +
+  theme_pub + labs(x = NULL, y = NULL, fill = "Spearman rho") +
+  ggtitle("EMPIR score correlations (cell level)")
+save_plot3(p_cor, file.path(OUTDIR, "12_correlation", "EMPIR_correlation_heatmap"),
+           w = 8, h = 7)
+
+save_tbl_txt(as.data.frame(cor_mat) %>% rownames_to_column("score"),
+             file.path(OUTDIR, "12_correlation", "EMPIR_spearman_rho.txt"))
+save_tbl_txt(as.data.frame(pval_mat) %>% rownames_to_column("score"),
+             file.path(OUTDIR, "12_correlation", "EMPIR_spearman_pval.txt"))
+
+# 6b. 反馈环散点图
+feedback_pairs <- list(c("E_norm","M_norm"), c("M_norm","P_norm"),
+                       c("P_norm","I_norm"), c("I_norm","E_norm"),
+                       c("I_norm","R_norm"), c("E_norm","R_norm"))
+
+scatter_list <- lapply(feedback_pairs, function(pair) {
+  ggplot(macro@meta.data, aes(.data[[pair[1]]], .data[[pair[2]]], color = group)) +
+    geom_point(size = 0.2, alpha = 0.4) +
+    geom_smooth(method = "lm", se = FALSE, linewidth = 0.8) +
+    theme_pub + labs(x = pair[1], y = pair[2]) +
+    ggtitle(paste0(pair[1], " vs ", pair[2]))
+})
+p_scatter <- wrap_plots(scatter_list, ncol = 3)
+save_plot3(p_scatter, file.path(OUTDIR, "12_correlation", "EMPIR_feedback_scatterplots"),
+           w = 18, h = 12)
+
+# 6c. 分组相关性
+group_cor_list <- lapply(TARGET_GROUPS, function(g) {
+  sub_mat <- macro@meta.data[macro$group == g, scores]
+  cr <- cor(sub_mat, method = "spearman")
+  as.data.frame(as.table(cr)) %>%
+    rename(Score1 = Var1, Score2 = Var2, rho = Freq) %>%
+    mutate(group = g)
+}) %>% bind_rows()
+save_tbl_txt(group_cor_list, file.path(OUTDIR, "12_correlation", "EMPIR_correlation_by_group.txt"))
+
+
+############################################################
+# 步骤 7：巨噬细胞分亚群分析
+############################################################
+
+# 7a. cluster marker
+DefaultAssay(macro) <- "RNA"
+macro <- join_layers_if_needed(macro, assay_use = "RNA")
+Idents(macro) <- "macro_clusters"
+
+macro_markers <- FindAllMarkers(macro, assay = "RNA", only.pos = TRUE,
+                                min.pct = 0.25, logfc.threshold = 0.25,
+                                test.use = "wilcox")
+if (!"gene" %in% colnames(macro_markers)) {
+  macro_markers <- macro_markers %>% rownames_to_column("gene")
+}
+save_tbl_txt(macro_markers, file.path(OUTDIR, "13_subclusters", "macro_subcluster_markers.txt"))
+
+macro_top10 <- macro_markers %>%
+  group_by(cluster) %>%
+  slice_max(order_by = avg_log2FC, n = 10, with_ties = FALSE)
+save_tbl_txt(macro_top10, file.path(OUTDIR, "13_subclusters", "macro_subcluster_top10.txt"))
+
+p_heat <- DoHeatmap(macro, features = unique(macro_top10$gene)) + NoLegend()
+save_plot3(p_heat, file.path(OUTDIR, "13_subclusters", "macro_subcluster_heatmap"), w = 16, h = 14)
+
+# 7b. EMPIR 评分在亚群间比较
+empir_by_cluster <- macro@meta.data %>%
+  group_by(macro_clusters) %>%
+  summarise(n = n(),
+            across(all_of(scores), list(mean = mean, median = median), .names = "{.col}_{.fn}"),
+            .groups = "drop")
+save_tbl_txt(empir_by_cluster,
+             file.path(OUTDIR, "13_subclusters", "EMPIR_by_macro_cluster.txt"))
+
+vln_cluster_list <- lapply(seq_along(scores), function(i) {
+  VlnPlot(macro, features = scores[i], group.by = "macro_clusters", pt.size = 0) +
+    theme_pub + ggtitle(score_labels[i]) + NoLegend()
+})
+p_vln_cluster <- wrap_plots(vln_cluster_list, ncol = 5)
+save_plot3(p_vln_cluster, file.path(OUTDIR, "13_subclusters", "EMPIR_violin_by_cluster"),
+           w = 25, h = 6)
+
+# 7c. 亚群在四组中的分布
+tab_sub <- as.data.frame(table(group = macro$group, cluster = macro$macro_clusters))
+tab_sub$Freq <- as.integer(tab_sub$Freq)
+tab_sub <- tab_sub %>% filter(Freq > 0) %>%
+  group_by(group) %>% mutate(prop = Freq / sum(Freq)) %>% ungroup()
+save_tbl_txt(tab_sub, file.path(OUTDIR, "13_subclusters", "macro_subcluster_composition.txt"))
+
+p_comp <- ggplot(tab_sub, aes(x = group, y = prop, fill = cluster)) +
+  geom_col(width = 0.78, color = "black", linewidth = 0.15) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  theme_pub + labs(x = NULL, y = "Proportion", title = "Macrophage sub-cluster composition")
+save_plot3(p_comp, file.path(OUTDIR, "13_subclusters", "macro_subcluster_composition_bar"),
+           w = 10, h = 8)
+
+# 7d. 亚群内四组两两差异
+group_pairs <- combn(TARGET_GROUPS, 2, simplify = FALSE)
+for (cl in unique(as.character(macro$macro_clusters))) {
+  sub_cl <- subset(macro, subset = macro_clusters == cl)
+  sub_cl <- join_layers_if_needed(sub_cl, assay_use = "RNA")
+  gp_tab <- table(sub_cl$group)
+  for (pair in group_pairs) {
+    g1 <- pair[1]; g2 <- pair[2]
+    g1_n <- ifelse(g1 %in% names(gp_tab), as.numeric(gp_tab[g1]), 0)
+    g2_n <- ifelse(g2 %in% names(gp_tab), as.numeric(gp_tab[g2]), 0)
+    if (ncol(sub_cl) < 20 || g1_n < 3 || g2_n < 3) next
+    res <- tryCatch({
+      FindMarkers(sub_cl, ident.1 = g1, ident.2 = g2,
+                  group.by = "group", logfc.threshold = 0.10,
+                  min.pct = 0.1, only.pos = FALSE, test.use = "wilcox")
+    }, error = function(e) NULL)
+    if (!is.null(res) && nrow(res) > 0) {
+      res <- res %>% rownames_to_column("gene") %>%
+        mutate(cluster = cl, contrast = paste0(g1, "vs", g2))
+      save_tbl_txt(res, file.path(OUTDIR, "13_subclusters",
+                                  paste0("DEG_cluster", safe_filename(cl), "_",
+                                         g1, "vs", g2, ".txt")))
+    }
+  }
+}
+
+############################################################
+# 步骤 8a：AUCell 通路活性评分
+############################################################
+
+if (requireNamespace("AUCell", quietly = TRUE)) {
+  library(AUCell)
+  
+  genesets <- list(
+    Glycolysis     = filter_genes(c("SLC2A1","HK2","HK3","PFKFB3","PKM","LDHA",
+                                    "SLC16A3","PDK1","ENO1","GPI","ALDOA","TPI1",
+                                    "GAPDH","PGK1","PGAM1"), macro),
+    OXPHOS         = filter_genes(c("SDHA","SDHB","SDHC","SDHD","IDH2","OGDH","CS",
+                                    "ACO2","FH","MDH2","NDUFA1","NDUFS1","UQCRC1",
+                                    "COX5A","ATP5F1A"), macro),
+    NLRP3_inflam   = filter_genes(c("NLRP3","CASP1","IL1B","IL18","PYCARD","GSDMD"), macro),
+    NF_kB          = filter_genes(c("NFKB1","NFKB2","RELA","RELB","REL","NFKBIA",
+                                    "NFKBIB","IKBKB","CHUK"), macro),
+    M1_signature   = filter_genes(I_genes, macro),
+    M2_signature   = filter_genes(R_genes, macro),
+    Efferocytosis  = filter_genes(c("MERTK","TYRO3","AXL","GAS6","STAB1","CD36",
+                                    "ANXA1"), macro),
+    Epigenetic_act = filter_genes(c("KDM6B","KAT2A","KAT2B","BRD4","EP300",
+                                    "CREBBP","SMARCA4"), macro)
+  )
+  genesets <- genesets[sapply(genesets, length) >= 3]
+  
+  expr_mat <- GetAssayData(macro, layer = "data")
+  cells_rankings <- AUCell_buildRankings(expr_mat, plotStats = FALSE)
+  cells_AUC <- AUCell_calcAUC(genesets, cells_rankings)
+  
+  auc_mat <- as.data.frame(t(getAUC(cells_AUC)))
+  colnames(auc_mat) <- paste0("AUC_", colnames(auc_mat))
+  macro <- AddMetaData(macro, auc_mat)
+  
+  auc_cols <- colnames(auc_mat)
+  for (ac in auc_cols) {
+    p_ac <- FeaturePlot(macro, features = ac, reduction = "umap_macro",
+                        min.cutoff = "q05", max.cutoff = "q95",
+                        order = TRUE, raster = TRUE, pt.size = 0.3) + theme_pub
+    save_plot3(p_ac, file.path(OUTDIR, "14_AUCell", paste0(ac, "_umap")), w = 8, h = 7)
+  }
+  
+  auc_vln_list <- lapply(auc_cols, function(ac) {
+    VlnPlot(macro, features = ac, group.by = "group", pt.size = 0) +
+      theme_pub + NoLegend()
+  })
+  p_auc_vln <- wrap_plots(auc_vln_list, ncol = 4)
+  save_plot3(p_auc_vln, file.path(OUTDIR, "14_AUCell", "AUCell_violin_4groups"),
+             w = 20, h = 5 * ceiling(length(auc_cols)/4))
+  
+  save_tbl_txt(macro@meta.data %>%
+                 select(group, macro_clusters, macro_subtype, all_of(auc_cols)),
+               file.path(OUTDIR, "14_AUCell", "AUCell_scores_per_cell.txt"))
+  
+  message("AUCell 分析完成。")
+} else {
+  message("AUCell 未安装，跳过。请运行 BiocManager::install('AUCell')")
+}
+
+
+############################################################
+# 步骤 8b：Monocle3 伪时序分析
+############################################################
+if (requireNamespace("monocle3", quietly = TRUE) &&
+    requireNamespace("SeuratWrappers", quietly = TRUE)) {
+  library(monocle3)
+  library(SeuratWrappers)
+  
+  cds <- as.cell_data_set(macro)
+  reducedDims(cds)$UMAP <- Embeddings(macro, "umap_macro")
+  cds <- cluster_cells(cds)
+  cds <- learn_graph(cds)
+  
+  # FS 组作为伪时序起点
+  fs_cells <- colnames(macro)[macro$group == "FS"]
+  if (length(fs_cells) > 0) {
+    umap_coords <- Embeddings(macro, "umap_macro")
+    fs_umap <- umap_coords[fs_cells, , drop = FALSE]
+    root_cell <- fs_cells[which.min(fs_umap[, 1])]
+    cds <- order_cells(cds, root_cells = root_cell)
+    macro$pseudotime <- pseudotime(cds)
+    
+    p_pseudo <- FeaturePlot(macro, features = "pseudotime", reduction = "umap_macro",
+                            order = TRUE, raster = TRUE, pt.size = 0.3) +
+      scale_color_viridis_c() + theme_pub + ggtitle("Pseudotime (Monocle3)")
+    save_plot3(p_pseudo, file.path(OUTDIR, "15_monocle3", "pseudotime_umap"), w = 8, h = 7)
+    
+    p_pseudo_box <- ggplot(macro@meta.data, aes(group, pseudotime, fill = group)) +
+      geom_boxplot(outlier.size = 0.3) + theme_pub +
+      labs(x = NULL, y = "Pseudotime", title = "Pseudotime by group") + NoLegend()
+    save_plot3(p_pseudo_box, file.path(OUTDIR, "15_monocle3", "pseudotime_boxplot_group"),
+               w = 8, h = 6)
+    
+    pseudo_empir <- macro@meta.data %>%
+      select(pseudotime, group, all_of(scores)) %>%
+      tidyr::pivot_longer(cols = all_of(scores), names_to = "score", values_to = "value") %>%
+      mutate(score = factor(score, levels = scores, labels = score_labels))
+    
+    p_pseudo_empir <- ggplot(pseudo_empir, aes(pseudotime, value, color = group)) +
+      geom_point(size = 0.1, alpha = 0.2) +
+      geom_smooth(method = "loess", se = FALSE, linewidth = 1) +
+      facet_wrap(~ score, nrow = 1, scales = "free_y") +
+      theme_pub + labs(x = "Pseudotime", y = "Normalized score") +
+      ggtitle("EMPIR scores along pseudotime")
+    save_plot3(p_pseudo_empir, file.path(OUTDIR, "15_monocle3", "EMPIR_along_pseudotime"),
+               w = 25, h = 6)
+  } else {
+    warning("FS 组中无巨噬细胞，跳过伪时序。")
+  }
+  message("Monocle3 分析完成。")
+} else {
+  message("monocle3/SeuratWrappers 未安装，跳过步骤 8b。")
+}
+
+############################################################
+# 步骤 8c：CellChat 细胞通讯分析
+############################################################
+if (requireNamespace("CellChat", quietly = TRUE)) {
+  library(CellChat)
+  
+  cellchat_list <- list()
+  for (g in TARGET_GROUPS) {
+    sub_g <- subset(macro, subset = group == g)
+    if (ncol(sub_g) < 30) {
+      message("  ", g, " 组巨噬细胞太少，跳过 CellChat")
+      next
+    }
+    sub_g$cellchat_label <- as.character(sub_g$macro_subtype)
+    cc_obj <- createCellChat(sub_g, group.by = "cellchat_label")
+    CellChatDB <- CellChatDB.human
+    cc_obj@DB <- CellChatDB
+    cc_obj <- subsetData(cc_obj)
+    cc_obj <- identifyOverExpressedGenes(cc_obj)
+    cc_obj <- identifyOverExpressedInteractions(cc_obj)
+    cc_obj <- computeCommunProb(cc_obj, type = "triMean")
+    cc_obj <- filterCommunication(cc_obj, min.cells = 5)
+    cc_obj <- computeCommunProbPathway(cc_obj)
+    cc_obj <- aggregateNet(cc_obj)
+    cellchat_list[[g]] <- cc_obj
+    net_df <- subsetCommunication(cc_obj)
+    save_tbl_txt(net_df, file.path(OUTDIR, "16_cellchat",
+                                   paste0("CellChat_communications_", g, ".txt")))
+  }
+  
+  if (length(cellchat_list) >= 2) {
+    cc_merged <- mergeCellChat(cellchat_list, add.names = names(cellchat_list))
+    saveRDS(cc_merged, file.path(OUTDIR, "08_rds", "cellchat_merged_macro.rds"))
+  }
+  saveRDS(cellchat_list, file.path(OUTDIR, "08_rds", "cellchat_list_macro.rds"))
+  message("CellChat 分析完成。")
+} else {
+  message("CellChat 未安装，跳过步骤 8c。")
+}
+
+############################################################
+# 步骤 9：导出 ODE 输入表
+############################################################
+# 9a. 每组 EMPIR 均值
+ode_input <- macro@meta.data %>%
+  group_by(group) %>%
+  summarise(
+    n_cells   = n(),
+    E_mean    = mean(E_norm),
+    M_mean    = mean(M_norm),
+    P_mean    = mean(P_norm),
+    I_mean    = mean(I_norm),
+    R_mean    = mean(R_norm),
+    E_median  = median(E_norm),
+    M_median  = median(M_norm),
+    P_median  = median(P_norm),
+    I_median  = median(I_norm),
+    R_median  = median(R_norm),
+    E_sd      = sd(E_norm),
+    M_sd      = sd(M_norm),
+    P_sd      = sd(P_norm),
+    I_sd      = sd(I_norm),
+    R_sd      = sd(R_norm),
+    .groups   = "drop"
+  )
+
+# 伪时间映射：FS=0, DFS=1, DFU=2, DFUH=3
+time_map <- data.frame(group = TARGET_GROUPS, pseudo_t = c(0, 1, 2, 3))
+ode_input <- left_join(ode_input, time_map, by = "group")
+save_tbl_txt(ode_input, file.path(OUTDIR, "17_ODE_input", "ODE_EMPIR_group_means.txt"))
+
+# 删除所有 pseudo_t 相关列
+#ode_input <- ode_input[, !grepl("pseudo_t", colnames(ode_input))]
+# 重新 join 一次
+#ode_input <- left_join(ode_input, time_map, by = "group")
+# 确认
+#print(colnames(ode_input))
+
+# 9b. 宽格式矩阵
+# 确认 pseudo_t 列存在
+print(colnames(ode_input))
+# 如果存在，用 base R 方式创建 ode_wide
+ode_wide <- ode_input[, c("group", "pseudo_t", "E_mean", "M_mean", "P_mean", "I_mean", "R_mean")]
+colnames(ode_wide) <- c("group", "t", "E", "M", "P", "I", "R")
+save_tbl_txt(ode_wide, file.path(OUTDIR, "17_ODE_input", "ODE_EMPIR_wide.txt"))
+
+# 9c. 长格式
+ode_long <- ode_wide %>%
+  tidyr::pivot_longer(cols = c(E, M, P, I, R), names_to = "variable", values_to = "value")
+save_tbl_txt(ode_long, file.path(OUTDIR, "17_ODE_input", "ODE_EMPIR_long.txt"))
+
+# 9d. 单细胞水平全部数据（用于 bootstrap）
+save_tbl_txt(macro@meta.data %>%
+               select(group, orig.ident, macro_clusters, macro_subtype,
+                      E_norm, M_norm, P_norm, I_norm, R_norm),
+             file.path(OUTDIR, "17_ODE_input", "ODE_EMPIR_single_cell.txt"))
+
+# 9e. 按亚群导出（方便亚群特异性 ODE 建模）
+ode_by_subtype <- macro@meta.data %>%
+  group_by(macro_subtype, group) %>%
+  summarise(
+    n_cells = n(),
+    E = mean(E_norm), M = mean(M_norm), P = mean(P_norm),
+    I = mean(I_norm), R = mean(R_norm),
+    .groups = "drop"
+  ) %>%
+  left_join(time_map, by = "group")
+save_tbl_txt(ode_by_subtype, file.path(OUTDIR, "17_ODE_input", "ODE_EMPIR_by_subtype.txt"))
+
+# ---- 最终保存 ----
+saveRDS(macro, file.path(OUTDIR, "08_rds", "macrophage_EMPIR_final.rds"))
+############################################################
+# DFU 三锁正反馈闭环 ODE 建模与干预模拟
+
+##############################
+# 0. 安装与加载包
+##############################
+# install.packages(c("deSolve","FME","lhs","ggplot2","dplyr",
+#                     "tidyr","patchwork","data.table"))
+library(deSolve)
+library(FME)
+library(lhs)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+library(data.table)
+set.seed(1234)
+
+##############################
+# 1. 路径与数据读入
+##############################
+PROJECT_DIR <- "D:/ShengXin/SingleCell/GSE165816"
+OUTDIR      <- file.path(PROJECT_DIR, "FS_DFS_DFU_DFUH_out")
+ODE_DIR     <- file.path(OUTDIR, "18_ODE_modeling")
+dir.create(ODE_DIR, showWarnings = FALSE, recursive = TRUE)
+
+save_plot3 <- function(p, stem, w = 10, h = 7, dpi = 600) {
+  ggsave(paste0(stem, ".pdf"),  plot = p, width = w, height = h, useDingbats = FALSE)
+  ggsave(paste0(stem, ".png"),  plot = p, width = w, height = h, dpi = dpi, bg = "white")
+  ggsave(paste0(stem, ".tiff"), plot = p, width = w, height = h,
+         dpi = dpi, device = "tiff", compression = "lzw", bg = "white")
+}
+
+save_tbl_txt <- function(df, path) {
+  data.table::fwrite(as.data.table(df), file = path, sep = "\t", quote = FALSE)
+}
+
+theme_pub <- theme_classic(base_size = 14) +
+  theme(panel.border     = element_rect(fill = NA, colour = "black", linewidth = 0.4),
+        axis.title       = element_text(face = "bold"),
+        plot.title       = element_text(face = "bold", hjust = 0.5),
+        legend.title     = element_text(face = "bold"),
+        strip.background = element_rect(fill = "grey95", colour = NA),
+        strip.text       = element_text(face = "bold"))
+
+obs_data <- fread(file.path(OUTDIR, "17_ODE_input", "ODE_EMPIR_wide.txt"))
+message("观测数据：")
+print(obs_data)
+obs_t    <- obs_data$t
+obs_vals <- as.matrix(obs_data[, c("E","M","P","I","R")])
+
+# ============================================================
+# 关键修复：统一初始值提取函数，避免 E.E 双重命名
+# ============================================================
+get_init <- function(obs_mat, row = 1) {
+  c(E = unname(obs_mat[row, "E"]),
+    M = unname(obs_mat[row, "M"]),
+    P = unname(obs_mat[row, "P"]),
+    I = unname(obs_mat[row, "I"]),
+    R = unname(obs_mat[row, "R"]))
+}
+
+##############################
+# 2. 定义 ODE 模型（v2: 分层 dI/dt）
+##############################
+H <- function(x, n = 2, K = 0.5) {
+  x_safe <- pmax(x, 0)
+  x_safe^n / (K^n + x_safe^n)
+}
+
+# ★ v2 模型：dI 改为分层加和式
+# a71*H(E)     → Lock 1 单独驱动炎症（早期）
+# a72*H(E*M)   → Lock 1+2 协同放大（中期）
+# a73*H(E*M*P) → 三锁完全闭合的非线性放大（慢性期）
+three_lock_ode <- function(t, state, parms) {
+  E <- state["E"]; M <- state["M"]; P <- state["P"]
+  I <- state["I"]; R <- state["R"]
+  T1 <- parms["T1"]; T2 <- parms["T2"]; T3 <- parms["T3"]
+  Ti <- parms["Ti"]; Tr <- parms["Tr"]
+  
+  dE <- (parms["D"] + parms["a1"]*H(I) + parms["a2"]*H(M)) * (1 - E) -
+    (parms["c1"] + T1) * E
+  dM <- (parms["a3"]*H(E) + parms["a4"]*H(P)) * (1 - M) -
+    (parms["c2"] + T2) * M
+  dP <- (parms["a5"]*H(M) + parms["a6"]*H(E)) * (1 - P) -
+    (parms["c3"] + T3) * P
+  
+  # ★ 分层加和式 dI/dt
+  dI <- (parms["a71"]*H(E) +
+           parms["a72"]*H(E*M) +
+           parms["a73"]*H(E*M*P)) * (1 - I) -
+    (parms["c4"] + Ti) * I - parms["r2"]*H(R)*I
+  
+  dR <- (parms["b0"] + parms["b1"]*(1 - H(I)) + Tr) * (1 - R) -
+    parms["c5"] * R
+  
+  list(c(dE = unname(dE), dM = unname(dM), dP = unname(dP),
+         dI = unname(dI), dR = unname(dR)))
+}
+
+##############################
+# 3. 参数空间定义（v2: a7 → a71, a72, a73）
+##############################
+par_names <- c("D","a1","a2","a3","a4","a5","a6",
+               "a71","a72","a73",
+               "c1","c2","c3","c4","c5","b0","b1","r2")
+
+par_lower <- c(D=0.01, a1=0.05, a2=0.05, a3=0.05, a4=0.05,
+               a5=0.05, a6=0.05,
+               a71=0.01, a72=0.01, a73=0.01,
+               c1=0.05, c2=0.05, c3=0.05, c4=0.05, c5=0.05,
+               b0=0.01, b1=0.05, r2=0.01)
+
+par_upper <- c(D=0.8, a1=2.0, a2=2.0, a3=2.0, a4=2.0,
+               a5=2.0, a6=2.0,
+               a71=2.0, a72=2.0, a73=3.0,
+               c1=1.5, c2=1.5, c3=1.5, c4=1.5, c5=1.5,
+               b0=0.5, b1=2.0, r2=1.5)
+
+##############################
+# 4. LHS 采样 + 参数筛选
+##############################
+N_SAMPLES <- 10000   # 参数多了 2 个，采样数增加
+N_TOP     <- 100
+
+lhs_mat <- randomLHS(N_SAMPLES, length(par_names))
+colnames(lhs_mat) <- par_names
+par_samples <- sweep(lhs_mat, 2, par_upper - par_lower, "*")
+par_samples <- sweep(par_samples, 2, par_lower, "+")
+
+eval_model <- function(par_vec) {
+  parms <- c(par_vec, T1 = 0, T2 = 0, T3 = 0, Ti = 0, Tr = 0)
+  init  <- get_init(obs_vals, row = 1)
+  out <- tryCatch({
+    ode(y = init, times = obs_t, func = three_lock_ode, parms = parms,
+        method = "lsoda", rtol = 1e-4, atol = 1e-4)
+  }, error = function(e) NULL,
+  warning = function(w) {
+    tryCatch(suppressWarnings(
+      ode(y = init, times = obs_t, func = three_lock_ode, parms = parms,
+          method = "lsoda", rtol = 1e-3, atol = 1e-3)
+    ), error = function(e) NULL)
+  })
+  if (is.null(out) || nrow(out) != length(obs_t)) return(Inf)
+  pred <- out[, c("E","M","P","I","R")]
+  weights <- c(E = 1, M = 1, P = 1, I = 2, R = 2)
+  sse <- sum(sweep((pred - obs_vals)^2, 2, weights, "*"))
+  return(sse)
+}
+
+message("正在评估 ", N_SAMPLES, " 组参数（v2 分层模型）...")
+sse_vec <- numeric(N_SAMPLES)
+for (i in 1:N_SAMPLES) {
+  sse_vec[i] <- eval_model(par_samples[i, ])
+  if (i %% 1000 == 0) message("  已完成 ", i, "/", N_SAMPLES)
+}
+
+message("有效 SSE 数: ", sum(is.finite(sse_vec)))
+message("最小 SSE: ", round(min(sse_vec[is.finite(sse_vec)]), 4))
+
+valid_idx <- which(is.finite(sse_vec))
+if (length(valid_idx) < 10) {
+  warning("有效参数集不足 10 个，请检查参数范围或模型结构。")
+}
+top_idx   <- valid_idx[order(sse_vec[valid_idx])][1:min(N_TOP, length(valid_idx))]
+top_pars  <- as.data.frame(par_samples[top_idx, ])
+top_pars$SSE  <- sse_vec[top_idx]
+top_pars$rank <- 1:nrow(top_pars)
+
+save_tbl_txt(top_pars, file.path(ODE_DIR, "LHS_top_parameter_sets_v2.txt"))
+
+best_par <- as.numeric(par_samples[top_idx[1], ])
+names(best_par) <- par_names
+message("最优参数集 SSE = ", round(sse_vec[top_idx[1]], 4))
+message("最优参数：")
+print(round(best_par, 4))
+
+##############################
+# 5. 最优参数集拟合可视化
+##############################
+parms_best <- c(best_par, T1 = 0, T2 = 0, T3 = 0, Ti = 0, Tr = 0)
+init_best  <- get_init(obs_vals, row = 1)
+t_fine <- seq(0, max(obs_t), length.out = 200)
+
+out_best <- as.data.frame(ode(y = init_best, times = t_fine,
+                              func = three_lock_ode, parms = parms_best,
+                              method = "lsoda", rtol = 1e-4, atol = 1e-4))
+
+out_long <- out_best %>%
+  pivot_longer(cols = c(E, M, P, I, R), names_to = "variable", values_to = "value")
+
+obs_long <- obs_data %>%
+  select(t, E, M, P, I, R) %>%
+  pivot_longer(cols = c(E, M, P, I, R), names_to = "variable", values_to = "value")
+
+var_colors <- c(E = "#E64B35", M = "#4DBBD5", P = "#00A087",
+                I = "#F39B7F", R = "#3C5488")
+
+p_fit <- ggplot(out_long, aes(x = time, y = value, color = variable)) +
+  geom_line(linewidth = 1) +
+  geom_point(data = obs_long, aes(x = t, y = value, color = variable),
+             size = 3, shape = 16) +
+  scale_color_manual(values = var_colors) +
+  theme_pub +
+  labs(x = "Disease Severity (FS -> DFS -> DFU -> DFUH)",
+       y = "Normalized score (0-1)", color = "Variable",
+       title = "EMPIR v2 model fit (hierarchical inflammation)") +
+  annotate("text", x = 0, y = 0.02,
+           label = paste0("SSE = ", round(sse_vec[top_idx[1]], 4)),
+           hjust = 0, size = 4)
+
+save_plot3(p_fit, file.path(ODE_DIR, "ODE_fit_best_parameter_v2"), w = 10, h = 7)
+
+p_fit_facet <- ggplot(out_long, aes(x = time, y = value)) +
+  geom_line(aes(color = variable), linewidth = 1) +
+  geom_point(data = obs_long, aes(x = t, y = value), size = 3, shape = 16) +
+  facet_wrap(~ variable, nrow = 1, scales = "free_y") +
+  scale_color_manual(values = var_colors) +
+  theme_pub + theme(legend.position = "none") +
+  labs(x = "Disease Severity", y = "Score",
+       title = "EMPIR v2 dynamics: model vs data")
+
+save_plot3(p_fit_facet, file.path(ODE_DIR, "ODE_fit_facet_v2"), w = 20, h = 5)
+
+##############################
+# 6. Ensemble 不确定性带
+##############################
+ensemble_list <- list()
+for (i in 1:nrow(top_pars)) {
+  pvec <- as.numeric(top_pars[i, par_names])
+  names(pvec) <- par_names
+  p_all <- c(pvec, T1 = 0, T2 = 0, T3 = 0, Ti = 0, Tr = 0)
+  init_i <- get_init(obs_vals, row = 1)
+  out_i <- tryCatch({
+    as.data.frame(ode(y = init_i, times = t_fine, func = three_lock_ode,
+                      parms = p_all, method = "lsoda", rtol = 1e-4, atol = 1e-4))
+  }, error = function(e) NULL,
+  warning = function(w) {
+    tryCatch(suppressWarnings(
+      as.data.frame(ode(y = init_i, times = t_fine, func = three_lock_ode,
+                        parms = p_all, method = "lsoda", rtol = 1e-3, atol = 1e-3))
+    ), error = function(e) NULL)
+  })
+  if (!is.null(out_i)) {
+    out_i$par_set <- i
+    ensemble_list[[i]] <- out_i
+  }
+}
+ensemble_df <- bind_rows(ensemble_list)
+
+ensemble_summary <- ensemble_df %>%
+  pivot_longer(cols = c(E, M, P, I, R), names_to = "variable", values_to = "value") %>%
+  group_by(time, variable) %>%
+  summarise(median = median(value),
+            q025 = quantile(value, 0.025),
+            q975 = quantile(value, 0.975), .groups = "drop")
+
+p_ensemble <- ggplot(ensemble_summary, aes(x = time)) +
+  geom_ribbon(aes(ymin = q025, ymax = q975, fill = variable), alpha = 0.2) +
+  geom_line(aes(y = median, color = variable), linewidth = 1) +
+  geom_point(data = obs_long, aes(x = t, y = value, color = variable),
+             size = 3, shape = 16) +
+  scale_color_manual(values = var_colors) +
+  scale_fill_manual(values = var_colors) +
+  theme_pub +
+  labs(x = "Disease Severity", y = "Score",
+       title = paste0("EMPIR v2 ensemble (top ", nrow(top_pars), " sets, 95% CI)"))
+
+save_plot3(p_ensemble, file.path(ODE_DIR, "ODE_ensemble_uncertainty_v2"), w = 10, h = 7)
+
+##############################
+# 7. 干预模拟
+##############################
+T_STRENGTH <- 0.5
+scenarios <- list(
+  "No treatment"         = c(T1=0, T2=0, T3=0, Ti=0, Tr=0),
+  "T1 only (microenv)"   = c(T1=T_STRENGTH, T2=0, T3=0, Ti=0, Tr=0),
+  "T2 only (metabolic)"  = c(T1=0, T2=T_STRENGTH, T3=0, Ti=0, Tr=0),
+  "T3 only (epigenetic)" = c(T1=0, T2=0, T3=T_STRENGTH, Ti=0, Tr=0),
+  "T1+T2 (microenv+met)" = c(T1=T_STRENGTH, T2=T_STRENGTH, T3=0, Ti=0, Tr=0),
+  "T2+T3 (met+epi)"      = c(T1=0, T2=T_STRENGTH, T3=T_STRENGTH, Ti=0, Tr=0),
+  "T1+T3 (microenv+epi)" = c(T1=T_STRENGTH, T2=0, T3=T_STRENGTH, Ti=0, Tr=0),
+  "T1+T2+T3 (triple)"    = c(T1=T_STRENGTH, T2=T_STRENGTH, T3=T_STRENGTH, Ti=0, Tr=0),
+  "Anti-inflam (Ti)"      = c(T1=0, T2=0, T3=0, Ti=T_STRENGTH, Tr=0),
+  "Triple + Ti + Tr"      = c(T1=T_STRENGTH, T2=T_STRENGTH, T3=T_STRENGTH,
+                              Ti=T_STRENGTH*0.5, Tr=T_STRENGTH*0.3)
+)
+
+t_sim <- seq(0, 5, length.out = 300)
+t_treat_start <- 1.5
+
+sim_results <- list()
+for (sc_name in names(scenarios)) {
+  sc_T <- scenarios[[sc_name]]
+  
+  parms_pre <- c(best_par, T1=0, T2=0, T3=0, Ti=0, Tr=0)
+  t_pre <- t_sim[t_sim <= t_treat_start]
+  out_pre <- tryCatch({
+    as.data.frame(ode(y = init_best, times = t_pre,
+                      func = three_lock_ode, parms = parms_pre,
+                      method = "lsoda", rtol = 1e-4, atol = 1e-4))
+  }, error = function(e) NULL)
+  
+  if (is.null(out_pre)) next
+  
+  state_at_treat <- as.numeric(out_pre[nrow(out_pre), c("E","M","P","I","R")])
+  names(state_at_treat) <- c("E","M","P","I","R")
+  
+  parms_post <- c(best_par, sc_T)
+  t_post <- t_sim[t_sim >= t_treat_start]
+  out_post <- tryCatch({
+    as.data.frame(ode(y = state_at_treat, times = t_post,
+                      func = three_lock_ode, parms = parms_post,
+                      method = "lsoda", rtol = 1e-4, atol = 1e-4))
+  }, error = function(e) NULL)
+  
+  if (is.null(out_post)) next
+  
+  out_full <- rbind(out_pre, out_post[-1, ])
+  out_full$scenario <- sc_name
+  sim_results[[sc_name]] <- out_full
+}
+
+sim_all <- bind_rows(sim_results)
+sim_long <- sim_all %>%
+  pivot_longer(cols = c(E, M, P, I, R), names_to = "variable", values_to = "value")
+
+p_IR <- ggplot(sim_long %>% filter(variable %in% c("I","R")),
+               aes(x = time, y = value, color = scenario)) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = t_treat_start, linetype = "dashed", color = "grey50") +
+  annotate("text", x = t_treat_start + 0.05, y = 0.95, label = "Treatment start",
+           hjust = 0, size = 3, color = "grey50") +
+  facet_wrap(~ variable, ncol = 2) +
+  theme_pub +
+  labs(x = "Disease Severity (pseudo-time)", y = "Score",
+       title = "EMPIR v2: Intervention simulation (I and R)") +
+  theme(legend.position = "bottom", legend.text = element_text(size = 9))
+
+save_plot3(p_IR, file.path(ODE_DIR, "intervention_I_R_comparison_v2"), w = 14, h = 7)
+
+p_sim_all <- ggplot(sim_long, aes(x = time, y = value, color = scenario)) +
+  geom_line(linewidth = 0.6, alpha = 0.8) +
+  geom_vline(xintercept = t_treat_start, linetype = "dashed", color = "grey50") +
+  facet_wrap(~ variable, nrow = 1) +
+  theme_pub +
+  labs(x = "Disease Severity", y = "Score",
+       title = "EMPIR v2: All variables under different interventions") +
+  theme(legend.position = "bottom", legend.text = element_text(size = 8))
+
+save_plot3(p_sim_all, file.path(ODE_DIR, "intervention_all_variables_v2"), w = 25, h = 7)
+
+no_treat_endpoint <- sim_all %>%
+  filter(scenario == "No treatment", time == max(time))
+
+sim_endpoint <- sim_all %>%
+  group_by(scenario) %>%
+  filter(time == max(time)) %>%
+  ungroup() %>%
+  select(scenario, E, M, P, I, R) %>%
+  mutate(I_reduction = no_treat_endpoint$I - I,
+         R_increase  = R - no_treat_endpoint$R)
+
+save_tbl_txt(sim_endpoint, file.path(ODE_DIR, "intervention_endpoint_summary_v2.txt"))
+
+##############################
+# 8. 早期 vs 晚期干预对比
+##############################
+treat_times <- c(0.5, 1.0, 1.5, 2.0, 2.5)
+triple_T <- c(T1=T_STRENGTH, T2=T_STRENGTH, T3=T_STRENGTH, Ti=0, Tr=0)
+
+timing_results <- list()
+for (tt in treat_times) {
+  parms_pre <- c(best_par, T1=0, T2=0, T3=0, Ti=0, Tr=0)
+  t_pre  <- t_sim[t_sim <= tt]
+  t_post <- t_sim[t_sim >= tt]
+  
+  out_pre <- tryCatch({
+    as.data.frame(ode(y = init_best, times = t_pre,
+                      func = three_lock_ode, parms = parms_pre,
+                      method = "lsoda", rtol = 1e-4, atol = 1e-4))
+  }, error = function(e) NULL)
+  if (is.null(out_pre)) next
+  
+  state_tt <- as.numeric(out_pre[nrow(out_pre), c("E","M","P","I","R")])
+  names(state_tt) <- c("E","M","P","I","R")
+  
+  parms_post <- c(best_par, triple_T)
+  out_post <- tryCatch({
+    as.data.frame(ode(y = state_tt, times = t_post,
+                      func = three_lock_ode, parms = parms_post,
+                      method = "lsoda", rtol = 1e-4, atol = 1e-4))
+  }, error = function(e) NULL)
+  if (is.null(out_post)) next
+  
+  out_full <- rbind(out_pre, out_post[-1, ])
+  out_full$treat_start <- paste0("t=", tt)
+  timing_results[[as.character(tt)]] <- out_full
+}
+
+timing_all <- bind_rows(timing_results)
+timing_long <- timing_all %>%
+  pivot_longer(cols = c(E, M, P, I, R), names_to = "variable", values_to = "value")
+
+p_timing <- ggplot(timing_long %>% filter(variable %in% c("I","R")),
+                   aes(x = time, y = value, color = treat_start)) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ variable, ncol = 2) +
+  theme_pub +
+  labs(x = "Disease Severity", y = "Score", color = "Treatment start",
+       title = "EMPIR v2: Triple-lock intervention — early vs late")
+
+save_plot3(p_timing, file.path(ODE_DIR, "timing_early_vs_late_v2"), w = 14, h = 7)
+
+##############################
+# 9. 局部敏感性分析
+##############################
+message("正在进行局部敏感性分析（v2）...")
+
+model_fme <- function(parms_vec) {
+  parms <- c(parms_vec, T1=0, T2=0, T3=0, Ti=0, Tr=0)
+  init  <- get_init(obs_vals, row = 1)
+  out <- as.data.frame(ode(y = init, times = obs_t, func = three_lock_ode,
+                           parms = parms, method = "lsoda",
+                           rtol = 1e-4, atol = 1e-4))
+  out[, c("time","E","M","P","I","R")]
+}
+
+sens <- sensFun(func = model_fme, parms = best_par,
+                sensvar = c("E","M","P","I","R"), varscale = 1)
+sens_summary <- summary(sens)
+save_tbl_txt(as.data.frame(sens_summary),
+             file.path(ODE_DIR, "sensitivity_local_summary_v2.txt"))
+
+sens_df <- as.data.frame(sens)
+sens_long <- sens_df %>%
+  pivot_longer(cols = all_of(par_names), names_to = "param", values_to = "sens_value")
+
+# I 的敏感性
+sens_I <- sens_long %>% filter(var == "I") %>%
+  group_by(param) %>%
+  summarise(mean_sens = mean(abs(sens_value)), .groups = "drop") %>%
+  arrange(desc(mean_sens))
+
+# R 的敏感性
+sens_R <- sens_long %>% filter(var == "R") %>%
+  group_by(param) %>%
+  summarise(mean_sens = mean(abs(sens_value)), .groups = "drop") %>%
+  arrange(desc(mean_sens))
+
+p_sens_I <- ggplot(sens_I, aes(x = reorder(param, mean_sens), y = mean_sens)) +
+  geom_col(fill = "#F39B7F") + coord_flip() +
+  theme_pub + labs(x = NULL, y = "Mean |sensitivity|",
+                   title = "v2: Parameter sensitivity for I (pro-inflammatory)")
+
+p_sens_R <- ggplot(sens_R, aes(x = reorder(param, mean_sens), y = mean_sens)) +
+  geom_col(fill = "#3C5488") + coord_flip() +
+  theme_pub + labs(x = NULL, y = "Mean |sensitivity|",
+                   title = "v2: Parameter sensitivity for R (repair)")
+
+p_sens_both <- p_sens_I | p_sens_R
+save_plot3(p_sens_both, file.path(ODE_DIR, "sensitivity_I_R_barplot_v2"), w = 14, h = 7)
+
+##############################
+# 10. 全局敏感性：LHS PRCC
+##############################
+message("正在计算 LHS 偏秩相关（v2）...")
+
+lhs_output <- matrix(NA, nrow = N_SAMPLES, ncol = 2,
+                     dimnames = list(NULL, c("I_final","R_final")))
+
+for (i in 1:N_SAMPLES) {
+  pvec <- par_samples[i, ]
+  parms_i <- c(pvec, T1=0, T2=0, T3=0, Ti=0, Tr=0)
+  init_i  <- get_init(obs_vals, row = 1)
+  out_i <- tryCatch({
+    as.data.frame(ode(y = init_i, times = c(0, 3), func = three_lock_ode,
+                      parms = parms_i, method = "lsoda",
+                      rtol = 1e-4, atol = 1e-4))
+  }, error = function(e) NULL,
+  warning = function(w) {
+    tryCatch(suppressWarnings(
+      as.data.frame(ode(y = init_i, times = c(0, 3), func = three_lock_ode,
+                        parms = parms_i, method = "lsoda",
+                        rtol = 1e-3, atol = 1e-3))
+    ), error = function(e) NULL)
+  })
+  if (!is.null(out_i) && nrow(out_i) >= 2) {
+    lhs_output[i, "I_final"] <- out_i[2, "I"]
+    lhs_output[i, "R_final"] <- out_i[2, "R"]
+  }
+  if (i %% 2000 == 0) message("  PRCC: ", i, "/", N_SAMPLES)
+}
+
+valid <- complete.cases(lhs_output)
+message("有效 LHS 输出: ", sum(valid), "/", N_SAMPLES)
+
+lhs_valid_pars <- as.data.frame(par_samples[valid, ])
+lhs_valid_out  <- as.data.frame(lhs_output[valid, ])
+
+prcc_I <- sapply(par_names, function(pn) {
+  cor(rank(lhs_valid_pars[[pn]]), rank(lhs_valid_out$I_final), method = "spearman")
+})
+prcc_R <- sapply(par_names, function(pn) {
+  cor(rank(lhs_valid_pars[[pn]]), rank(lhs_valid_out$R_final), method = "spearman")
+})
+
+prcc_df <- data.frame(parameter = par_names, PRCC_I = prcc_I, PRCC_R = prcc_R)
+save_tbl_txt(prcc_df, file.path(ODE_DIR, "PRCC_global_sensitivity_v2.txt"))
+
+prcc_long <- prcc_df %>%
+  pivot_longer(cols = c(PRCC_I, PRCC_R), names_to = "output", values_to = "PRCC") %>%
+  mutate(output = ifelse(output == "PRCC_I", "I (pro-inflammatory)", "R (repair)"))
+
+p_prcc <- ggplot(prcc_long, aes(x = reorder(parameter, abs(PRCC)),
+                                y = PRCC, fill = output)) +
+  geom_col(position = "dodge", width = 0.7) +
+  coord_flip() +
+  geom_hline(yintercept = c(-0.3, 0.3), linetype = "dashed", color = "grey50") +
+  scale_fill_manual(values = c("I (pro-inflammatory)" = "#F39B7F",
+                               "R (repair)" = "#3C5488")) +
+  theme_pub +
+  labs(x = NULL, y = "Partial Rank Correlation Coefficient",
+       fill = "Output variable",
+       title = "EMPIR v2: Global sensitivity (PRCC)") +
+  theme(legend.position = "bottom")
+
+save_plot3(p_prcc, file.path(ODE_DIR, "PRCC_global_sensitivity_barplot_v2"), w = 10, h = 8)
+
+##############################
+# 11. Profile Likelihood 参数辨识性分析
+##############################
+# ★ v2.1 修复：
+#   - 移除 SSE_min + 3.84 卡方阈值（20 观测-18 参数仅 2 残差自由度，
+#     大样本渐近 chi-squared 近似完全不成立）
+#   - 改用 SSE_max/SSE_min 比值 + 曲线形状联合判定辨识性
+#   - facet_wrap(scales="free") 让每个子图独立 Y 轴，展示真实 Profile 形状
+#   - 新增归一化版本（SSE/SSE_min）便于跨参数比较
+##############################
+message("========== 开始 Profile Likelihood 分析 ==========")
+
+# ---------- 11a. Profile 扫描（计算部分不变）----------
+profile_one_point <- function(fix_idx, fix_val, init_pars, lower, upper) {
+  free_idx   <- setdiff(1:length(init_pars), fix_idx)
+  free_init  <- init_pars[free_idx]
+  free_lower <- lower[free_idx]
+  free_upper <- upper[free_idx]
+  
+  obj_fn <- function(free_pars) {
+    full_pars <- numeric(length(init_pars))
+    names(full_pars) <- names(init_pars)
+    full_pars[fix_idx]  <- fix_val
+    full_pars[free_idx] <- free_pars
+    eval_model(full_pars)
+  }
+  
+  res <- tryCatch({
+    optim(free_init, obj_fn, method = "L-BFGS-B",
+          lower = free_lower, upper = free_upper,
+          control = list(maxit = 200, factr = 1e10))
+  }, error = function(e) list(value = Inf))
+  
+  return(res$value)
+}
+
+N_PROFILE_PTS <- 30
+
+profile_results <- list()
+for (p_idx in 1:length(par_names)) {
+  pname <- par_names[p_idx]
+  message("  Profile Likelihood: ", pname, " (", p_idx, "/", length(par_names), ")")
+  
+  p_best  <- best_par[p_idx]
+  scan_lo <- max(par_lower[p_idx], p_best * 0.2)
+  scan_hi <- min(par_upper[p_idx], p_best * 5.0)
+  if (scan_hi - scan_lo < 1e-6) {
+    scan_lo <- par_lower[p_idx]
+    scan_hi <- par_upper[p_idx]
+  }
+  scan_vals <- seq(scan_lo, scan_hi, length.out = N_PROFILE_PTS)
+  
+  sse_profile <- numeric(N_PROFILE_PTS)
+  for (j in 1:N_PROFILE_PTS) {
+    sse_profile[j] <- profile_one_point(
+      fix_idx = p_idx, fix_val = scan_vals[j],
+      init_pars = best_par, lower = par_lower, upper = par_upper
+    )
+  }
+  
+  profile_results[[pname]] <- data.frame(
+    parameter = pname,
+    value     = scan_vals,
+    SSE       = sse_profile,
+    stringsAsFactors = FALSE
+  )
+}
+
+profile_all <- bind_rows(profile_results)
+save_tbl_txt(profile_all, file.path(ODE_DIR, "profile_likelihood_raw.txt"))
+
+# ---------- 11b. 辨识性判定（SSE 比值法）----------
+# 基于相对 SSE 变化幅度而非绝对卡方阈值
+# 判定标准：
+#   SSE_max/SSE_min > 2.0  且曲线为 U 形 → Well identifiable
+#   SSE_max/SSE_min > 1.3                  → Partially identifiable
+#   SSE_max/SSE_min > 1.05                 → Weakly constrained
+#   SSE_max/SSE_min ≤ 1.05                 → Non-identifiable（SSE 变化 <5%）
+
+best_sse <- sse_vec[top_idx[1]]
+# 视觉参考阈值：SSE_min 的 1.5 倍（50% 增量），仅做图形参考，不做严格推断
+best_sse_pl     <- min(profile_all$SSE[is.finite(profile_all$SSE)])
+threshold_visual <- best_sse_pl * 1.5
+
+message("Profile SSE 全局最小值: ", round(best_sse_pl, 6))
+message("视觉参考阈值 (1.5x):   ", round(threshold_visual, 6))
+
+identifiability_summary <- data.frame(
+  parameter    = par_names,
+  best_value   = best_par,
+  CI_lower     = NA_real_,
+  CI_upper     = NA_real_,
+  SSE_ratio    = NA_real_,
+  identifiable = NA_character_,
+  stringsAsFactors = FALSE
+)
+
+for (p_idx in 1:length(par_names)) {
+  pname <- par_names[p_idx]
+  pdata <- profile_results[[pname]]
+  pdata <- pdata[is.finite(pdata$SSE), ]
+  
+  if (nrow(pdata) < 5) {
+    identifiability_summary$identifiable[p_idx] <- "Insufficient data"
+    next
+  }
+  
+  sse_min_p <- min(pdata$SSE)
+  sse_max_p <- max(pdata$SSE)
+  ratio_p   <- sse_max_p / sse_min_p
+  identifiability_summary$SSE_ratio[p_idx] <- ratio_p
+  
+  # 曲线形状判断：最小值在中间（U 形）vs 边缘（单调）
+  min_idx <- which.min(pdata$SSE)
+  n_pts   <- nrow(pdata)
+  shape   <- ifelse(min_idx <= 3 || min_idx >= n_pts - 2,
+                    "monotonic", "valley")
+  
+  # 辨识性判定
+  if (ratio_p > 2.0 && shape == "valley") {
+    ident <- "Well identifiable"
+  } else if (ratio_p > 1.3) {
+    ident <- "Partially identifiable"
+  } else if (ratio_p > 1.05) {
+    ident <- "Weakly constrained"
+  } else {
+    ident <- "Non-identifiable"
+  }
+  identifiability_summary$identifiable[p_idx] <- ident
+  
+  # CI 区间：使用 1.5x SSE_min 作为视觉阈值划定参考区间
+  within_ci <- pdata$value[pdata$SSE <= threshold_visual]
+  if (length(within_ci) > 0 && length(within_ci) < nrow(pdata)) {
+    identifiability_summary$CI_lower[p_idx] <- min(within_ci)
+    identifiability_summary$CI_upper[p_idx] <- max(within_ci)
+  } else {
+    # 全部在阈值内 → 不可约束，报扫描范围
+    identifiability_summary$CI_lower[p_idx] <- min(pdata$value)
+    identifiability_summary$CI_upper[p_idx] <- max(pdata$value)
+  }
+}
+
+message("\n=== 参数辨识性汇总（SSE 比值法）===")
+print(identifiability_summary)
+save_tbl_txt(identifiability_summary, file.path(ODE_DIR, "parameter_identifiability.txt"))
+
+# ---------- 11c. Figure S3：Profile Likelihood 图（free Y 轴）----------
+p_profile <- ggplot(profile_all %>% filter(is.finite(SSE)),
+                    aes(x = value, y = SSE)) +
+  geom_line(linewidth = 0.8, color = "#4DBBD5") +
+  geom_point(size = 0.8, color = "#4DBBD5") +
+  geom_hline(yintercept = threshold_visual, linetype = "dashed",
+             color = "red", linewidth = 0.5) +
+  geom_hline(yintercept = best_sse_pl, linetype = "dotted",
+             color = "grey40", linewidth = 0.4) +
+  facet_wrap(~ parameter, scales = "free", ncol = 4) +
+  theme_pub +
+  theme(strip.text = element_text(size = 10)) +
+  labs(x = "Parameter value", y = "SSE (re-optimized)",
+       title = "Profile Likelihood Analysis (EMPIR v2)",
+       subtitle = paste0("Grey dotted: SSE_min = ", round(best_sse_pl, 4),
+                         ";  Red dashed: 1.5 x SSE_min = ",
+                         round(threshold_visual, 4)))
+
+save_plot3(p_profile, file.path(ODE_DIR, "FigS3_profile_likelihood"), w = 16, h = 14)
+
+# ---------- 11d. 归一化 Profile 图（SSE / SSE_min）----------
+profile_norm <- profile_all %>%
+  filter(is.finite(SSE)) %>%
+  mutate(SSE_ratio = SSE / best_sse_pl)
+
+p_profile_norm <- ggplot(profile_norm, aes(x = value, y = SSE_ratio)) +
+  geom_line(linewidth = 0.8, color = "#4DBBD5") +
+  geom_point(size = 0.8, color = "#4DBBD5") +
+  geom_hline(yintercept = 1.0, linetype = "dotted",
+             color = "grey40", linewidth = 0.4) +
+  geom_hline(yintercept = 1.5, linetype = "dashed",
+             color = "red", linewidth = 0.5) +
+  facet_wrap(~ parameter, scales = "free_x", ncol = 4) +
+  theme_pub +
+  theme(strip.text = element_text(size = 10)) +
+  labs(x = "Parameter value",
+       y = expression(SSE / SSE[min]),
+       title = "Profile Likelihood — normalized (EMPIR v2)",
+       subtitle = "Red dashed: 50% SSE increase threshold") +
+  coord_cartesian(ylim = c(0.95, NA))
+
+save_plot3(p_profile_norm,
+           file.path(ODE_DIR, "FigS3_profile_likelihood_normalized"), w = 16, h = 14)
+
+# ---------- 11e. 辨识性 SSE 比值柱状图 ----------
+ident_colors <- c("Well identifiable"      = "#00A087",
+                  "Partially identifiable"  = "#F39B7F",
+                  "Weakly constrained"      = "#FCBF49",
+                  "Non-identifiable"        = "#999999",
+                  "Insufficient data"       = "#CCCCCC")
+
+p_ident_bar <- ggplot(identifiability_summary %>% filter(!is.na(SSE_ratio)),
+                      aes(x = reorder(parameter, SSE_ratio),
+                          y = SSE_ratio, fill = identifiable)) +
+  geom_col(width = 0.7) +
+  geom_hline(yintercept = c(1.05, 1.3, 2.0),
+             linetype = c("dotted","dashed","solid"),
+             color = "grey50", linewidth = 0.4) +
+  scale_fill_manual(values = ident_colors) +
+  coord_flip() +
+  theme_pub +
+  labs(x = NULL,
+       y = expression(SSE[max] / SSE[min]),
+       fill = "Identifiability",
+       title = "EMPIR v2: Parameter identifiability (SSE ratio)") +
+  annotate("text", x = 0.5, y = 1.05, label = "5%",  size = 3, hjust = -0.2) +
+  annotate("text", x = 0.5, y = 1.3,  label = "30%", size = 3, hjust = -0.2) +
+  annotate("text", x = 0.5, y = 2.0,  label = "100%",size = 3, hjust = -0.2)
+
+save_plot3(p_ident_bar, file.path(ODE_DIR, "parameter_identifiability_barplot"), w = 10, h = 8)
+
+##############################
+# 12. 输出参数表（含 95% CI 和辨识性）
+##############################
+best_par_df <- data.frame(
+  parameter   = par_names,
+  description = c("Basal damage input (diabetes)",
+                  "I -> E feedback", "M -> E feedback",
+                  "E -> M activation", "P -> M maintenance",
+                  "M -> P activation", "E -> P direct",
+                  "E alone -> I (single-lock)",
+                  "E*M -> I (dual-lock synergy)",
+                  "E*M*P -> I (triple-lock amplification)",
+                  "E decay", "M decay", "P decay", "I decay", "R decay",
+                  "R basal production", "I suppression releases R",
+                  "R suppresses I"),
+  best_value  = round(best_par, 4),
+  CI_lower    = round(identifiability_summary$CI_lower, 4),
+  CI_upper    = round(identifiability_summary$CI_upper, 4),
+  SSE_ratio   = round(identifiability_summary$SSE_ratio, 4),
+  identifiable = identifiability_summary$identifiable,
+  lower_bound = par_lower,
+  upper_bound = par_upper,
+  stringsAsFactors = FALSE
+)
+
+save_tbl_txt(best_par_df, file.path(ODE_DIR, "model_parameters_v2_with_CI.txt"))
+
+par_stats <- top_pars %>%
+  select(all_of(par_names)) %>%
+  summarise(across(everything(), list(mean = mean, sd = sd,
+                                      q025 = ~quantile(., 0.025),
+                                      q975 = ~quantile(., 0.975)),
+                   .names = "{.col}_{.fn}")) %>%
+  pivot_longer(everything(), names_to = "stat", values_to = "value") %>%
+  separate(stat, into = c("parameter","metric"), sep = "_(?=[^_]+$)")
+
+save_tbl_txt(par_stats, file.path(ODE_DIR, "parameter_ensemble_statistics_v2.txt"))

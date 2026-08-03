@@ -1,0 +1,7 @@
+figure,panel,content,data_source,analysis_unit,source_data_file,generation_script,statistical_unit,claim_boundary,verification_status
+Figure 3,TO_MAP,Single-cell and macrophage source-data panels,GSE165816,Cell and sample,source_data/Figure3/TO_BE_EXPORTED,code/01_scRNA_preprocessing.R; code/02_macrophage_EMPIR.R,Sample for inference; cell for visualization,Secondary analysis; hypothesis-generating,TO_VERIFY
+Figure 5,TO_MAP,ODE model fit and intervention simulations,Derived EMPIR sample summaries,Ordinal group state,source_data/Figure5/TO_BE_EXPORTED,code/03_ODE_model.R,Ordinal state/model simulation,Qualitative exploratory model; not clinical prediction,TO_VERIFY
+Figure 6,TO_MAP,Sensitivity or robustness analyses,ODE parameter search,Parameter set,source_data/Figure6/TO_BE_EXPORTED,code/03_ODE_model.R,Parameter set,Exploratory robustness analysis,TO_VERIFY
+Supplementary Figure 1,TO_MAP,Quality control,GSE165816,Sample,source_data/Supplementary_Figure1/TO_BE_EXPORTED,code/01_scRNA_preprocessing.R,Sample,QC documentation,TO_VERIFY
+Supplementary Figure 2,TO_MAP,Annotation evidence,GSE165816,Cluster,source_data/Supplementary_Figure2/TO_BE_EXPORTED,code/01_scRNA_preprocessing.R,Cluster,Annotation evidence,TO_VERIFY
+Supplementary Figure 3,TO_MAP,Profile likelihood and identifiability,ODE model,Parameter,source_data/Supplementary_Figure3/TO_BE_EXPORTED,code/03_ODE_model.R,Parameter,Exploratory identifiability reference analysis,TO_VERIFY

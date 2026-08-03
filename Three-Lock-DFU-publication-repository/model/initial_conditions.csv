@@ -1,0 +1,2 @@
+source,E0,M0,P0,I0,R0,interpretation,verification_status
+First row of ODE_EMPIR_wide.tsv,GENERATED_AT_RUNTIME,GENERATED_AT_RUNTIME,GENERATED_AT_RUNTIME,GENERATED_AT_RUNTIME,GENERATED_AT_RUNTIME,Derived from first ordinal group state; not an individual patient measurement,TO_VERIFY_AFTER_RUN
